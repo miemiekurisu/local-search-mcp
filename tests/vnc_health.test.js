@@ -38,6 +38,17 @@ function listenOnLoopback(onConnection) {
     server.listen(0, '127.0.0.1', () => resolve({
       port: server.address().port,
       get connections() { return connections; },
+      // The kernel finishes the handshake before Node runs the server's accept callback,
+      // so a client that answers and drops the socket can resolve its own 'connect' a tick
+      // before the connection shows up here. Poll the event loop instead of reading the
+      // counter straight after the probe, or this races and reads 0.
+      async waitForConnections(n, timeoutMs = 2000) {
+        const deadline = Date.now() + timeoutMs;
+        while (connections < n && Date.now() < deadline) {
+          await new Promise((done) => setImmediate(done));
+        }
+        return connections;
+      },
       close: () => new Promise((done) => {
         for (const socket of sockets) socket.destroy();
         sockets.clear();
@@ -192,7 +203,9 @@ test('the probe result is cached, then refreshed once the cache expires', async 
     const first = await cached.status();
     const second = await cached.status();
     assert.equal(first, second, 'a cached answer is reused, not re-probed');
-    assert.equal(rfbListener.connections, 1);
+    assert.equal(await rfbListener.waitForConnections(1), 1);
+    await new Promise((done) => setImmediate(done));
+    assert.equal(rfbListener.connections, 1, 'the cached second call dialled nothing');
 
     await rfbListener.close();
     const shortLived = new VncHealth(envWith({ ...base, VNC_HEALTH_CACHE_MS: '0' }));
@@ -218,8 +231,11 @@ test('concurrent callers share one probe', async () => {
       health.status(), health.status(), health.status(), health.status(), health.status()
     ]);
     for (const status of results) assert.equal(status.ok, true);
-    assert.equal(rfbListener.connections, 1);
-    assert.equal(novncListener.connections, 1);
+    assert.equal(await rfbListener.waitForConnections(1), 1);
+    assert.equal(await novncListener.waitForConnections(1), 1);
+    await new Promise((done) => setImmediate(done));
+    assert.equal(rfbListener.connections, 1, 'five callers shared one RFB probe');
+    assert.equal(novncListener.connections, 1, 'five callers shared one noVNC probe');
   } finally {
     await rfbListener.close();
     await novncListener.close();

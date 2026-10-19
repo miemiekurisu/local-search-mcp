@@ -176,6 +176,11 @@ function sleep(ms) {
 // come from the four-entry browser-session catalog, so the cap only ever bites if a
 // human roams the whole web through one interactive page.
 const SESSION_DOMAIN_CAP = envInt('BROWSER_SESSION_DOMAIN_CAP', 64, 1);
+// SESSION_DOMAIN_CAP bounds one session's host set, but the number of session keys is
+// caller-supplied and unbounded, so the two per-key caches below need a cap of their
+// own: without it every session key ever seen keeps a Map entry alive for the life of
+// the process. Oldest key goes first (see _pruneSessionCaches).
+const SESSION_CACHE_KEYS_MAX = envInt('BROWSER_SESSION_CACHE_KEYS_MAX', 64, 1);
 const EMPTY_DOMAIN_SCOPE = new Set();
 
 function hostOf(urlLike) {
@@ -534,6 +539,13 @@ export class PlaywrightPool {
     // the sweep can escalate to a protocol close, then stop hammering a stubborn tab.
     this._strayAttempts = new Map();
     this._reapRunning = false;
+    // Monotonic suffix for ephemeral parked-page keys. Date.now() alone collides
+    // when two pages park inside the same millisecond, and the second park would
+    // then retire the first instead of keeping both.
+    this._ephemeralKeySeq = 0;
+    // Set by close(): a sweep scheduled just before shutdown must not run against a
+    // browser that is being torn down, and must not re-arm its own timer.
+    this._shuttingDown = false;
     this._reapTimer = null;
     this._reapDelayMs = 0;
     // Cached browser-level DevTools session, only ever used to retire a wedged tab.
@@ -587,20 +599,17 @@ export class PlaywrightPool {
     this._ownedPages.clear();
     this._strayPages.clear();
     this._strayAttempts.clear();
+    // Everything else keyed by a session belongs to the connection that is gone too.
+    this._sessionDomains.clear();
+    this._contextHeld.clear();
+    this._foreignPages = new WeakSet();
     // The protocol session belongs to the connection that is gone.
     this._browserCdp = null;
     this._resetKeptPages();
   }
 
   async _resetKeptPages() {
-    const promises = [];
-    for (const entry of this._keptPages.values()) {
-      promises.push(entry.page.close().catch(() => {}));
-      if (entry.ownsContext) {
-        promises.push(entry.context.close().catch(() => {}));
-      }
-    }
-    await Promise.all(promises);
+    for (const entry of [...this._keptPages.values()]) this._retireKeptEntry(entry);
     this._keptPages.clear();
   }
 
@@ -737,6 +746,43 @@ export class PlaywrightPool {
     if (entry && !entry.releasedAt) entry.releasedAt = Date.now();
   }
 
+  // Retire a parked page through the ownership ledger instead of a bare close(). A
+  // parked tab has no owner left to ask again, and Playwright will not accept a second
+  // close() for a page, so a close that never answers leaks the tab (and, in launch
+  // mode, the context it owns) for the lifetime of the browser. Marking the ledger is
+  // what lets the sweep escalate to a protocol close instead of asking forever.
+  _retireKeptEntry(entry) {
+    if (!entry) return;
+    const tracked = this._ownedPages.get(entry.page);
+    if (tracked) {
+      if (!tracked.releasedAt) tracked.releasedAt = Date.now();
+      tracked.closeAttemptedAt = Date.now();
+      this._scheduleReap(PAGE_CLOSE_WEDGE_MS + 250);
+    }
+    entry.page.close().catch(() => {});
+    if (entry.ownsContext) entry.context.close().catch(() => {});
+  }
+
+  // Both per-session caches are keyed by caller-supplied session keys, so cap how many
+  // keys they hold (LRU: Map insertion order is age order). The key the caller just
+  // touched is never the one dropped.
+  _pruneSessionCaches(keepKey) {
+    for (const map of [this._sessionDomains, this.hydratedSharedSessions]) {
+      while (map.size > SESSION_CACHE_KEYS_MAX) {
+        const oldest = map.keys().next().value;
+        if (oldest !== keepKey) {
+          map.delete(oldest);
+          continue;
+        }
+        const iter = map.keys();
+        iter.next();
+        const next = iter.next().value;
+        if (next === undefined) break;
+        map.delete(next);
+      }
+    }
+  }
+
   // Remember that a session touched the host of `urlLike`. Everything about CDP
   // session isolation hangs off this: a session may only read/write the cookies of
   // the hosts it has actually been to.
@@ -745,11 +791,15 @@ export class PlaywrightPool {
     const host = hostOf(urlLike);
     if (!host) return;
     let scope = this._sessionDomains.get(sessionKey);
-    if (!scope) {
+    if (scope) {
+      // Re-insert so Map order keeps this key as the most recently used one.
+      this._sessionDomains.delete(sessionKey);
+    } else {
       scope = new Set();
-      this._sessionDomains.set(sessionKey, scope);
     }
     if (scope.size < SESSION_DOMAIN_CAP) scope.add(host);
+    this._sessionDomains.set(sessionKey, scope);
+    this._pruneSessionCaches(sessionKey);
   }
 
   // Restore a saved session into a context. A private (launch-mode) context owns its
@@ -766,11 +816,12 @@ export class PlaywrightPool {
     const scopeSize = scope ? scope.size : Number.POSITIVE_INFINITY;
     const restored = this.hydratedSharedSessions.get(sessionKey);
     if (restored !== undefined && restored >= scopeSize) {
+      this._noteHydratedSession(sessionKey, restored);
       return;
     }
     const statePath = this.getSessionStatePath(sessionKey);
     if (!statePath || !fs.existsSync(statePath)) {
-      this.hydratedSharedSessions.set(sessionKey, scopeSize);
+      this._noteHydratedSession(sessionKey, scopeSize);
       return;
     }
     try {
@@ -817,8 +868,16 @@ export class PlaywrightPool {
     } catch (err) {
       console.log(`[browser] failed to restore shared session ${sessionKey}:`, err.message);
     } finally {
-      this.hydratedSharedSessions.set(sessionKey, scopeSize);
+      this._noteHydratedSession(sessionKey, scopeSize);
     }
+  }
+
+  // Same LRU convention as recordSessionHost: re-insert so the key just touched is the
+  // most recently used, then trim the map back to its cap.
+  _noteHydratedSession(sessionKey, scopeSize) {
+    this.hydratedSharedSessions.delete(sessionKey);
+    this.hydratedSharedSessions.set(sessionKey, scopeSize);
+    this._pruneSessionCaches(sessionKey);
   }
 
   // ── Page ownership ───────────────────────────────────────────────────────────
@@ -972,6 +1031,7 @@ export class PlaywrightPool {
   //      deliberately restricted to the one URL the pool navigates to itself, so a
   //      human tab in the visible browser is never a candidate.
   async _reapOrphanPages() {
+    if (this._shuttingDown) return { closed: 0, reason: 'shutting down' };
     if (this._reapRunning) return { closed: 0, reason: 'already running' };
     this._reapRunning = true;
     let closed = 0;
@@ -1215,6 +1275,9 @@ export class PlaywrightPool {
   // finished query go away shortly after the query, instead of at some later tick of
   // the interval -- or never, on a browser that goes idle right after.
   _scheduleReap(delayMs = PAGE_ORPHAN_GRACE_MS) {
+    // A sweep scheduled during shutdown would only re-arm a timer against a browser
+    // that is going away; the pool is done reclaiming.
+    if (this._shuttingDown) return;
     // The shorter wait wins: a task that just abandoned a close wants the sweep in a
     // few seconds, not after the full grace a merely unadopted popup would wait for.
     if (this._reapTimer) {
@@ -1232,18 +1295,11 @@ export class PlaywrightPool {
 
   _cleanupKeptPages() {
     const now = Date.now();
-    const promises = [];
-    for (const [key, entry] of this._keptPages) {
+    for (const [key, entry] of [...this._keptPages]) {
       if (now - entry.createdAt > KEPT_PAGE_TTL_MS) {
         this._keptPages.delete(key);
-        promises.push(entry.page.close().catch(() => {}));
-        if (entry.ownsContext) {
-          promises.push(entry.context.close().catch(() => {}));
-        }
+        this._retireKeptEntry(entry);
       }
-    }
-    if (promises.length > 0) {
-      Promise.all(promises).catch(() => {});
     }
   }
 
@@ -1258,8 +1314,7 @@ export class PlaywrightPool {
       const victimKey = keys.find((key) => !key.startsWith('session:')) ?? keys[0];
       const victim = this._keptPages.get(victimKey);
       this._keptPages.delete(victimKey);
-      victim.page.close().catch(() => {});
-      if (victim.ownsContext) victim.context.close().catch(() => {});
+      this._retireKeptEntry(victim);
     }
   }
 
@@ -1614,12 +1669,11 @@ export class PlaywrightPool {
           // Parking keeps this page for the human; the tabs it spawned are still ours
           // to close and nothing else will close them.
           this._closeTaskPopups(task);
-          const key = sessionKey ? `session:${sessionKey}` : `_ephemeral_${Date.now()}`;
+          const key = sessionKey
+            ? `session:${sessionKey}`
+            : `_ephemeral_${Date.now()}_${++this._ephemeralKeySeq}`;
           const existing = this._keptPages.get(key);
-          if (existing) {
-            existing.page.close().catch(() => {});
-            if (existing.ownsContext) existing.context.close().catch(() => {});
-          }
+          if (existing) this._retireKeptEntry(existing);
           this._keptPages.set(key, { page, context, ownsContext, createdAt: Date.now() });
           // The TTL sweep is not a bound (an entry is only ever dropped after
           // KEPT_PAGE_TTL_MS), so enforce the resident-page cap on every park.
@@ -1824,8 +1878,7 @@ export class PlaywrightPool {
     for (const [key, entry] of [...this._keptPages]) {
       if (!key.startsWith('session:')) {
         this._keptPages.delete(key);
-        entry.page.close().catch(() => {});
-        if (entry.ownsContext) entry.context.close().catch(() => {});
+        this._retireKeptEntry(entry);
       }
     }
     if (!this.connectedBrowser && this.searchContext) {
@@ -1845,9 +1898,13 @@ export class PlaywrightPool {
   }
 
   async close() {
+    this._shuttingDown = true;
     clearInterval(this._keptPagesCleanupTimer);
     clearInterval(this._sessionPagesCleanupTimer);
     clearInterval(this._pageReaperTimer);
+    this._keptPagesCleanupTimer = null;
+    this._sessionPagesCleanupTimer = null;
+    this._pageReaperTimer = null;
     if (this._reapTimer) clearTimeout(this._reapTimer);
     this._reapTimer = null;
     this._reapDelayMs = 0;
@@ -1903,5 +1960,16 @@ export class PlaywrightPool {
       await this.browser.close().catch(() => {});
       this.browser = null;
     }
+    // Everything the pool tracked died with the browser; drop the records so a reopen
+    // (or a long-lived process holding this pool) does not retain them.
+    this._keptPages.clear();
+    this._ownedPages.clear();
+    this._strayPages.clear();
+    this._sessionDomains.clear();
+    this.hydratedSharedSessions.clear();
+    this._foreignPages = new WeakSet();
+    this._activePageCount = 0;
+    this._reapedPages = 0;
+    this._reapedTargets = 0;
   }
 }

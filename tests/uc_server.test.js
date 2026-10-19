@@ -1,9 +1,8 @@
+import './helpers/scratch_env.mjs';
 process.env.RATE_LIMIT_MAX_REQUESTS = '2';
 process.env.RATE_LIMIT_WINDOW_MS = '60000';
 process.env.TRUST_PROXY = '1';
 process.env.MCP_BEARER_TOKEN = 'secret-token';
-process.env.ARTIFACT_DIR = new URL('./uc-server-artifacts/', import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1');
-process.env.BROWSER_STATE_DIR = new URL('./uc-server-state/', import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1');
 // /health reports the VNC half of noVNC, and this file asserts that nothing is
 // configured: an ambient password would make it dial ports that never exist here.
 delete process.env.NOVNC_PASSWORD;

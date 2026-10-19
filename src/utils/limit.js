@@ -10,14 +10,16 @@ export async function mapLimit(items, concurrency, fn, { timeoutMs } = {}) {
         if (timeoutMs) {
           let timerId;
           const timeoutPromise = new Promise((_, reject) => {
-            timerId = setTimeout(
-              () => reject(Object.assign(new Error(`mapLimit item timed out after ${timeoutMs}ms`), { code: 'MAP_LIMIT_TIMEOUT' })),
-              timeoutMs
-            );
-            if (typeof timerId?.unref === 'function') timerId.unref();
+            timerId = setTimeout(() => {
+              reject(Object.assign(new Error(`mapLimit item timed out after ${timeoutMs}ms`), { code: 'MAP_LIMIT_TIMEOUT' }));
+            }, timeoutMs);
           });
-          results[i] = await Promise.race([fn(items[i], i), timeoutPromise]);
-          clearTimeout(timerId);
+          if (typeof timerId?.unref === 'function') timerId.unref();
+          try {
+            results[i] = await Promise.race([fn(items[i], i), timeoutPromise]);
+          } finally {
+            clearTimeout(timerId);
+          }
         } else {
           results[i] = await fn(items[i], i);
         }

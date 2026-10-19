@@ -64,8 +64,13 @@ async function geocodeSubCity(query) {
   try {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 8000);
-    const res = await fetch(`${PHOTON_URL}?q=${encodeURIComponent(query)}&limit=3`, { signal: controller.signal });
-    clearTimeout(timer);
+    if (typeof timer?.unref === 'function') timer.unref();
+    let res;
+    try {
+      res = await fetch(`${PHOTON_URL}?q=${encodeURIComponent(query)}&limit=3`, { signal: controller.signal });
+    } finally {
+      clearTimeout(timer);
+    }
     if (!res.ok) return null;
     const data = await res.json();
     const feats = data.features || [];
@@ -340,8 +345,13 @@ async function fetchGeo(name, lang) {
   try {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 8000);
-    const res = await fetch(`${GEO_URL}?name=${encodeURIComponent(name)}&count=10&language=${lang}&format=json`, { signal: controller.signal });
-    clearTimeout(timer);
+    if (typeof timer?.unref === 'function') timer.unref();
+    let res;
+    try {
+      res = await fetch(`${GEO_URL}?name=${encodeURIComponent(name)}&count=10&language=${lang}&format=json`, { signal: controller.signal });
+    } finally {
+      clearTimeout(timer);
+    }
     if (!res.ok) return null;
     return await res.json();
   } catch {
@@ -353,6 +363,7 @@ async function fetchWeather(lat, lon) {
   try {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 15000);
+    if (typeof timer?.unref === 'function') timer.unref();
     const params = new URLSearchParams({
       latitude: lat,
       longitude: lon,
@@ -361,8 +372,12 @@ async function fetchWeather(lat, lon) {
       timezone: 'auto',
       forecast_days: '7'
     });
-    const res = await fetch(`${FORECAST_URL}?${params}`, { signal: controller.signal });
-    clearTimeout(timer);
+    let res;
+    try {
+      res = await fetch(`${FORECAST_URL}?${params}`, { signal: controller.signal });
+    } finally {
+      clearTimeout(timer);
+    }
     if (!res.ok) return { error: `HTTP ${res.status}` };
     const data = await res.json();
     if (data.error) return { error: data.reason || data.error };

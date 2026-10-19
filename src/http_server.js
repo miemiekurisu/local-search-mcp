@@ -556,10 +556,15 @@ export function createApp(kernelOverride, browserPoolOverride) {
       const origSend = transport.send.bind(transport);
       transport.send = (message) => {
         const task = sendQueue.then(() => {
-          const timeout = new Promise((_, reject) =>
-            setTimeout(() => reject(new Error('send timeout')), 10000)
-          );
-          return Promise.race([origSend(message), timeout]);
+          // The guard timer must be cleared when the write wins the race, otherwise a
+          // healthy SSE stream leaves a 10s timer (and its closure) on the event loop
+          // per message.
+          let timer;
+          const timeout = new Promise((_, reject) => {
+            timer = setTimeout(() => reject(new Error('send timeout')), 10000);
+            if (timer.unref) timer.unref();
+          });
+          return Promise.race([origSend(message), timeout]).finally(() => clearTimeout(timer));
         });
         sendQueue = task.catch(() => {});
         return task;
