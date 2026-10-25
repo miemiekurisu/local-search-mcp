@@ -210,6 +210,13 @@ function withTimeout(promise, ms, onTimeout = null) {
         } catch { /* the timeout error below is what the caller sees */ }
         const err = new Error(`Engine timed out after ${ms}ms`);
         err.code = 'ENGINE_TIMEOUT';
+        // The deadline belongs to this layer, so the engine's own phase trace - the only
+        // thing that separates "the SERP is slow" from "the pool held the page open" - is
+        // not in this error. Point at where it is instead of leaving the client with a
+        // bare number to guess at.
+        err.details = {
+          retry_hint: 'The engine logs where the time went ([ddg]/[browser] phase lines for this query). If this device cannot render a page inside the budget, raise ENGINE_TIMEOUT_MS or prefer the static endpoints (DUCKDUCKGO_ENDPOINTS=lite,html / LOW_POWER_DEVICE=true).'
+        };
         reject(err);
       }, ms);
       if (typeof timer?.unref === 'function') timer.unref();

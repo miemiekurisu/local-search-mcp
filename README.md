@@ -215,11 +215,11 @@ used only when a page-based engine fails.
 
 `duckduckgo` walks three DuckDuckGo endpoints inside one page slot until one answers:
 
-| Order | Endpoint | Measured here | Why it sits here |
-| ----- | -------- | ------------- | ---------------- |
-| 1 | `duckduckgo.com/?q=` | 200, ~170 KB rendered, direct links | The only SERP its `robots.txt` sanctions: `Disallow: /lite` and `Disallow: /html` sit above `Disallow: /*?`, then `Allow: /?*`. Renders results client-side. |
-| 2 | `html.duckduckgo.com/html/` | 202 challenge today, ~30 KB | Static and cheap, but `Disallow`ed and Bing-backed - the `ddgs` project labels that engine `provider="bing"` - so it mostly duplicates `bing`, and it is the hop that blocks first. |
-| 3 | `lite.duckduckgo.com/lite/` | 200, ~22 KB | Same caveats, smallest page of the three. |
+| Order | Endpoint | Measured here (Chromium) | Why it sits here |
+| ----- | -------- | ------------------------ | ---------------- |
+| 1 | `duckduckgo.com/?q=` | 200, ~170–580 KB rendered, direct links; plain HTTP gets a ~25 KB shell with no results | The only SERP its `robots.txt` sanctions: `Disallow: /lite` and `Disallow: /html` sit above `Disallow: /*?`, then `Allow: /?*`. Renders results client-side. |
+| 2 | `html.duckduckgo.com/html/` | 200, ~32 KB / 10 results; plain HTTP was a 202 challenge 3/3 times | Static and cheap, but `Disallow`ed and Bing-backed - the `ddgs` project labels that engine `provider="bing"` - so it mostly duplicates `bing`, and it is the hop that blocks first. |
+| 3 | `lite.duckduckgo.com/lite/` | 200, ~23 KB / 10 results; plain HTTP was a 202 challenge 2/3 times | Same caveats, smallest page of the three. |
 
 A soft block answers **HTTP 200 or 202** with an `anomaly-modal` challenge page, so status
 *and* body are classified together. Otherwise the challenge parses to zero results and the
@@ -229,6 +229,34 @@ limit that clears on its own.
 While another client is queued for a slot the order becomes cheapest-first
 (`lite,html,main`): on a one-slot board the scarce resource is the slot, so a 3.5 s static
 page beats a 9 s render-and-hold. `DUCKDUCKGO_ENDPOINTS` overrides the idle order.
+
+All three hosts belong to DuckDuckGo - there is no third-party mirror in this design, and
+`DUCKDUCKGO_ENDPOINTS` accepts only the ids `main`/`html`/`lite` and drops anything else.
+The numbers above are Chromium's: over the same egress, plain HTTP is answered with a 202
+challenge by both no-JS endpoints and with a result-less JS shell by the main SERP, which is
+why this engine has no raw-HTTP path at all.
+
+A missing egress is a different failure and must not be read as a rate limit. Without a
+working proxy the container cannot even complete a TLS handshake with these three hosts (TCP
+connect to 443 times out; the in-container resolver returns addresses that are not
+DuckDuckGo's), so every endpoint reports a navigation error instead of `ENGINE_BLOCKED`.
+Check `LAN_PROXY_SERVER` and `VISIBLE_BROWSER_PROXY_SERVER` before blaming DuckDuckGo.
+
+Two rules keep a single hop from deciding the whole search:
+
+* **A hop cannot spend the entire budget.** Each attempt gets at most the remaining budget
+  divided by the hops still untried (never under `4 s`; the last hop takes everything left).
+  Measured on a single-core board: the main SERP needed 51 s of a 20 s deadline, so with the
+  whole budget on the first hop `/html` (6 s) and `/lite` (9 s) were never navigated and the
+  caller got a bare `Engine timed out after 20000ms`. A *challenged* hop still costs almost
+  nothing - a challenge page answers in well under a second and the ladder moves on.
+* **`LOW_POWER_DEVICE=true` runs cheapest-first even with an empty queue** (`lite,html,main`).
+  The idle order above is a robots.txt choice, and it only pays off where the sanctioned SERP
+  can actually render in time; on a one-slot board it returns nothing but timeouts.
+
+When the engine-level deadline wins anyway, `failures[].details.retry_hint` points at the
+`[ddg]` phase trace in the server log - that trace is the only thing which separates a slow
+SERP from a page the pool held open after the results were parsed.
 
 ---
 

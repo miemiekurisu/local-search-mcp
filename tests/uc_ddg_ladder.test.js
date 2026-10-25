@@ -7,6 +7,7 @@ import { test } from 'node:test';
 import assert from 'node:assert';
 
 const { searchDuckDuckGo } = await import('../src/engines/duckduckgo_http.js');
+const { markSignalDeadline } = await import('../src/utils/abort.js');
 const DDG_HTML = '<div class="result"><a class="result__a" href="https://html.example.com/1">Html One</a><div class="result__snippet">html snippet</div></div>';
 // What the no-JS endpoint returns alongside organic results: sponsored blocks carrying
 // an ad-redirect href that would otherwise be served as a destination URL.
@@ -42,9 +43,9 @@ function scriptedPool({ contentFor = () => DDG_CLEAN, statusFor = () => 200, onG
     mouse: { async wheel() {} },
     async waitForTimeout() {},
     async waitForSelector() {},
-    async goto(url) {
+    async goto(url, opts) {
       navs.push(url);
-      if (onGoto) return onGoto(url);
+      if (onGoto) return onGoto(url, opts);
       return { status: () => statusFor(url) };
     },
     async content() { return contentFor(navs[navs.length - 1]); }
@@ -123,6 +124,38 @@ test('a budget too small to navigate is not reported as a parse failure', async 
   const err = await failure(searchDuckDuckGo('q', { browserPool: pool, signal }));
   assert.strictEqual(err.code, 'ENGINE_TIMEOUT');
   assert.deepStrictEqual(pool.navs, [], 'no page slot is occupied for a navigation that cannot finish');
+});
+// Measured on a single-core board: the main SERP needed 51 s of a 20 s budget while /html
+// answered in 6 s. Giving the whole deadline to the first hop meant the static endpoints
+// were never navigated and the caller only ever saw "Engine timed out after 20000ms".
+test('one slow hop cannot spend the whole ladder', async () => {
+  const timeouts = {};
+  const pool = scriptedPool({
+    onGoto: (url, opts) => {
+      timeouts[hop(url)] = opts?.timeout;
+      throw new Error(`page.goto: navigation timeout (${opts?.timeout}ms) exceeded`);
+    }
+  });
+  const signal = new AbortController().signal;
+  markSignalDeadline(signal, 20000);
+  const err = await failure(searchDuckDuckGo('q', { browserPool: pool, limit: 5, signal }));
+  assert.deepStrictEqual(Object.keys(timeouts), ['main', 'html', 'lite'], 'every hop is reached, not just the first');
+  assert.ok(timeouts.main < 20000 / 2, `main spent ${timeouts.main}ms of a 20s budget`);
+  assert.ok(timeouts.main >= 4000, `main's share (${timeouts.main}ms) is too small to navigate with`);
+  assert.ok(timeouts.html >= 4000 && timeouts.html < 20000, `html got ${timeouts.html}ms`);
+  assert.ok(timeouts.lite > timeouts.html, `the last hop keeps what is left (${timeouts.html}ms -> ${timeouts.lite}ms)`);
+  assert.strictEqual(err.code, 'SERP_PARSE_FAILED');
+});
+test('a low-power device starts at the cheapest endpoint even with nothing queued', async () => {
+  process.env.LOW_POWER_DEVICE = 'true';
+  try {
+    const pool = scriptedPool({ contentFor: (url) => (onHtml(url) ? DDG_HTML : DDG_CLEAN) });
+    const results = await searchDuckDuckGo('q', { browserPool: pool, limit: 5 });
+    assert.deepStrictEqual(pool.navs.map(hop), ['lite', 'html'], 'the 51s render is not the first thing a 1-slot board tries');
+    assert.strictEqual(results[0].url, 'https://html.example.com/1');
+  } finally {
+    delete process.env.LOW_POWER_DEVICE;
+  }
 });
 test('DUCKDUCKGO_ENDPOINTS controls the ladder', async () => {
   process.env.DUCKDUCKGO_ENDPOINTS = 'bogus,html';

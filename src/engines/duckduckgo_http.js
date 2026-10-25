@@ -129,6 +129,16 @@ function idleOrderToContended(ids) {
   return [...ids].sort((a, b) => (CHEAPNESS[a] ?? 9) - (CHEAPNESS[b] ?? 9));
 }
 
+// The same cheapest-first order is the only one that works at all on a single-core board,
+// independently of queue pressure: LOW_POWER_DEVICE is what selects MAX_CONCURRENT_PAGES=1
+// there, and the main SERP is client-rendered, so its navigation alone can outlast the
+// engine deadline (measured on one: 51 s for `best laptop 2026` against a 20 s budget,
+// while /html answered in 6 s and /lite in 9 s). Starting at main there does not honour
+// robots.txt any better - it returns no results at all. Read per call like DUCKDUCKGO_ENDPOINTS.
+function cheapestFirstRequested() {
+  return process.env.LOW_POWER_DEVICE === 'true';
+}
+
 // A navigation that cannot finish inside the engine's remaining budget only occupies
 // the page slot on someone else's behalf, so an attempt under this is not started.
 const MIN_ATTEMPT_BUDGET_MS = 4000;
@@ -267,17 +277,30 @@ export async function searchDuckDuckGo(query, opts = {}) {
       // this guard exists to avoid.
       const contended = typeof opts.browserPool.isContended === 'function' && opts.browserPool.isContended();
       const order = endpointOrder();
-      const attempts = (contended ? idleOrderToContended(order) : order).map((id) => ENDPOINTS[id](encoded));
+      const cheapFirst = contended || cheapestFirstRequested();
+      const attempts = (cheapFirst ? idleOrderToContended(order) : order).map((id) => ENDPOINTS[id](encoded));
 
       const tried = [];
       const blocks = [];
       const errors = [];
       const empties = [];
-      for (const attempt of attempts) {
+      for (let i = 0; i < attempts.length; i++) {
+        const attempt = attempts[i];
         const remaining = signalRemainingMs(signal);
         if (remaining !== null && remaining < MIN_ATTEMPT_BUDGET_MS) break;
         const baseTimeout = opts.timeoutMs || CONFIG.browserTimeoutMs || 45000;
-        const timeout = remaining === null ? baseTimeout : Math.max(1000, Math.min(baseTimeout, remaining));
+        // One hop must not spend the whole ladder. Handing the entire deadline to the
+        // first attempt means a first hop slower than that deadline never yields the page
+        // to the hops behind it: on the single-core board the main SERP needed 51 s of a
+        // 20 s budget, so /html (6 s) and /lite (9 s) were never navigated and the caller
+        // got a bare "Engine timed out after 20000ms". Split what is left over the hops
+        // still untried - never above what is left, never below a usable navigation - and
+        // let the last hop take everything that remains.
+        const left = attempts.length - i;
+        const share = remaining !== null && left > 1
+          ? Math.min(remaining, Math.max(MIN_ATTEMPT_BUDGET_MS, Math.floor(remaining / left)))
+          : remaining;
+        const timeout = share === null ? baseTimeout : Math.max(MIN_ATTEMPT_BUDGET_MS, Math.min(baseTimeout, share));
 
         tried.push(attempt.id);
         let html = '';
@@ -287,7 +310,7 @@ export async function searchDuckDuckGo(query, opts = {}) {
         try {
           const response = await page.goto(attempt.url, { waitUntil: 'domcontentloaded', timeout });
           mark(`${attempt.id}:goto`);
-          if (attempt === attempts[0] && !contended) await page.waitForTimeout(randomDelay(800, 2500));
+          if (i === 0 && !contended) await page.waitForTimeout(randomDelay(800, 2500));
           mark(`${attempt.id}:settle`);
           if (attempt.waitFor) {
             // The main SERP paints its results after load. Give it a bounded head start

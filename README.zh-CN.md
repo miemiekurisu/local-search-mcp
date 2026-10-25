@@ -213,11 +213,11 @@ Google Custom Search），仅在基于页面的引擎失败时使用。
 
 `duckduckgo` 在同一个页面槽位内依次尝试三个 DuckDuckGo 端点，直到其中一个返回结果：
 
-| 顺序 | 端点 | 本机实测 | 为什么排在这里 |
-| ---- | ---- | -------- | ---------------- |
-| 1 | `duckduckgo.com/?q=` | 200，渲染后约 170 KB，直链 | 它 `robots.txt` 里唯一放行的 SERP：`Disallow: /lite`、`Disallow: /html` 位于 `Disallow: /*?` 之上，其后才是 `Allow: /?*`。结果由前端渲染。 |
-| 2 | `html.duckduckgo.com/html/` | 当前是 202 挑战页，约 30 KB | 静态且便宜，但被 `Disallow`，而且结果来自 Bing——`ddgs` 项目把该引擎标为 `provider="bing"`——所以基本和 `bing` 重复，也正是最先被拦的一跳。 |
-| 3 | `lite.duckduckgo.com/lite/` | 200，约 22 KB | 与上一跳同样受限，三者中页面最小。 |
+| 顺序 | 端点 | 本机实测（Chromium） | 为什么排在这里 |
+| ---- | ---- | -------------------- | ---------------- |
+| 1 | `duckduckgo.com/?q=` | 200，渲染后约 170–580 KB，直链；纯 HTTP 只有约 25 KB 的空壳 | 它 `robots.txt` 里唯一放行的 SERP：`Disallow: /lite`、`Disallow: /html` 位于 `Disallow: /*?` 之上，其后才是 `Allow: /?*`。结果由前端渲染。 |
+| 2 | `html.duckduckgo.com/html/` | 200，约 32 KB、10 条；纯 HTTP 3/3 次是 202 挑战页 | 静态且便宜，但被 `Disallow`，而且结果来自 Bing——`ddgs` 项目把该引擎标为 `provider="bing"`——所以基本和 `bing` 重复，也正是最先被拦的一跳。 |
+| 3 | `lite.duckduckgo.com/lite/` | 200，约 23 KB、10 条；纯 HTTP 2/3 次是 202 挑战页 | 与上一跳同样受限，三者中页面最小。 |
 
 软封的形态是用 **HTTP 200 或 202** 返回一个 `anomaly-modal` 挑战页，因此状态码和响应体必须一起
 判定；否则挑战页会被解析成 0 条结果，客户端收到 `SERP_PARSE_FAILED`，看起来像选择器失效，而不是
@@ -225,6 +225,28 @@ Google Custom Search），仅在基于页面的引擎失败时使用。
 
 当有别的客户端正在排队等槽位时，顺序改为最省优先（`lite,html,main`）：单槽位机器上稀缺的资源是
 槽位本身，3.5 秒的静态页优于 9 秒的渲染并占用。`DUCKDUCKGO_ENDPOINTS` 可覆盖空闲时的顺序。
+
+三个端点都是 DuckDuckGo 自己的域名：这个设计里没有第三方镜像站，`DUCKDUCKGO_ENDPOINTS`
+也只接受 `main`/`html`/`lite` 这三个 id，写错的名字会被直接丢弃。上表是 Chromium 的实测数字，
+同一出口下纯 HTTP 会被两个 no-JS 端点回 202 挑战页、被主站回一个不含结果的 JS 空壳，
+所以该引擎不存在任何裸 HTTP 路径。
+
+连不上代理是另一种形态，不要和限流混淆：没有可用出口时容器连这三个域名都握不上手（TCP 443
+超时，容器内解析器返回的地址并不属于 DuckDuckGo），三个端点全部报导航错误而不是
+`ENGINE_BLOCKED`。这种情况先查 `LAN_PROXY_SERVER` 和 `VISIBLE_BROWSER_PROXY_SERVER`，
+再考虑是不是 DuckDuckGo 的问题。
+
+有两条规则保证某一跳不会决定整次搜索：
+
+* **单跳不能花光全部预算。** 每一跳最多拿到「剩余预算 ÷ 还未尝试的跳数」（下限 4 秒，最后一跳
+  拿走剩余全部）。单核机器上实测：主站 SERP 需要 51 秒，而预算只有 20 秒，把整段预算给第一跳
+  意味着 `html`（6 秒）和 `lite`（9 秒）永远不会被访问，客户端只剩一句
+  `Engine timed out after 20000ms`。被挑战的那一跳几乎不花时间——挑战页不到一秒就返回，阶梯继续往下。
+* **`LOW_POWER_DEVICE=true` 时空闲也按最省优先**（`lite,html,main`）。上面的默认顺序是出于
+  `robots.txt` 的考虑，只有被放行的 SERP 真能渲染得动时才划算；单槽位机器上它只会换来超时。
+
+即便如此仍被引擎级超时截断时，`failures[].details.retry_hint` 会指向服务端日志里的 `[ddg]`
+相位轨迹——只有它能区分「SERP 本身就慢」和「结果早已解析完、页面却被槽位扣着不放」。
 
 ---
 
