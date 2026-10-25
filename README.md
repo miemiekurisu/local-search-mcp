@@ -384,10 +384,18 @@ What changed under load:
   left the process, and all of Chromium, resident.
 - The anti-bot "linger" before closing a page is skipped while others are queued
   (`BROWSER_KEEP_LINGER_UNDER_LOAD=true` restores it), as are optional human-like waits.
+  It is also bounded by the page teardown budget, and each of its actions by what is left
+  of it: `hover()` used to inherit the 45s page default timeout while waiting for
+  actionability, so a sticky header over the results turned a 1.5-4s cosmetic linger into
+  a ~50s teardown. The engine deadline then fired on a query whose results had been parsed
+  seconds earlier (`ENGINE_TIMEOUT` on a working search) while the page slot stayed busy
+  long enough for the next client to be told `PAGE_BUSY`.
 - DuckDuckGo walks an endpoint ladder inside one slot instead of trusting a single URL, and
   it will not start a navigation that cannot finish inside the caller's remaining budget:
   it reports `ENGINE_TIMEOUT` rather than holding the slot and then reporting a parse
-  failure it did not cause.
+  failure it did not cause. A slow or failed search logs one `[ddg]` line with per-phase
+  timings (`DUCKDUCKGO_TRACE_SLOW_MS`, default 5000), and the same phases ride along in
+  `failures[].details.phases` so a timeout can be told apart from a slow SERP.
 - Session contexts are evicted LRU and never from under a running task, so
   `MAX_SESSION_CONTEXTS=1` is safe with concurrent clients.
 - Idle `/mcp-stream` and `/sse` sessions are reclaimed after `SESSION_IDLE_TTL_MS`.

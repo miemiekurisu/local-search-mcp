@@ -133,6 +133,13 @@ function idleOrderToContended(ids) {
 // the page slot on someone else's behalf, so an attempt under this is not started.
 const MIN_ATTEMPT_BUDGET_MS = 4000;
 
+// Phase timings are kept for every search (they cost two Date.now calls per step) but
+// only printed for one slow enough to be interesting. They also travel with a failure
+// in details.phases: once the engine-level deadline fires, upstream only sees
+// "Engine timed out after 20000ms", and without the phases there is no way to tell a
+// slow SERP from a page the pool held open long after the results were parsed.
+const SLOW_TRACE_MS = Math.max(1000, Number(process.env.DUCKDUCKGO_TRACE_SLOW_MS) || 5000);
+
 function unwrapDuckDuckGoLink(href) {
   if (href?.startsWith('//duckduckgo.com/l/?')) {
     try { href = new URL('https:' + href).searchParams.get('uddg') || href; } catch {}
@@ -142,6 +149,12 @@ function unwrapDuckDuckGoLink(href) {
 
 function pushResult(results, title, href, snippet) {
   const url = unwrapDuckDuckGoLink(href);
+  // y.js is DuckDuckGo's ad-click redirect: it forwards to the advertiser's Bing click
+  // URL, so it is not a destination the caller can read. Sponsored blocks are mixed into
+  // the main SERP as well as the no-JS one (measured: 3 of the first 6 results for a
+  // commercial query were y.js), and only the main endpoint needs this check to drop
+  // them -- the no-JS endpoint already skips its result--ad wrappers.
+  if (/^https?:\/\/duckduckgo\.com\/y\.js(?:[?#]|$)/.test(url || '')) return;
   if (title && /^https?:\/\//.test(url || '')) {
     results.push(makeResult({ title, url, snippet, engine: 'duckduckgo', rank: results.length + 1 }));
   }
@@ -154,8 +167,14 @@ function parseHtmlEndpoint(html, limit) {
   const $ = cheerio.load(html);
   const results = [];
   $('.result, .web-result').each((i, el) => {
-    const a = $(el).find('.result__a').first();
-    const snippet = $(el).find('.result__snippet').text() || $(el).find('.result__body').text();
+    const block = $(el);
+    // The no-JS SERP mixes sponsored blocks into the same list as organic ones. Their
+    // href is a duckduckgo.com/y.js redirect, not a destination, so serving one would
+    // hand the caller an ad URL that looks like a search result. SearXNG drops the same
+    // two classes from the same endpoint.
+    if (block.hasClass('result--ad') || block.hasClass('result--ad--small')) return;
+    const a = block.find('.result__a').first();
+    const snippet = block.find('.result__snippet').text() || block.find('.result__body').text();
     pushResult(results, normalizeWhitespace(a.text()), a.attr('href'), normalizeWhitespace(snippet));
   });
   return uniqueByUrl(results, limit).slice(0, limit);
@@ -205,6 +224,10 @@ function serpBlockSignal(status, html) {
   // instead of joining the shared isLikelyBlockedText markers, which also gate generic
   // page fetches: a blog post about captchas must not read as a blocked page.
   if (html.includes('anomaly-modal')) return 'anomaly-modal challenge';
+  // The same challenge also submits a #challenge-form (measured live in the 202 body,
+  // and what SearXNG keys its DDG captcha check on). Keeping both means a change to
+  // the modal wrapper alone still reads as a block instead of selector rot.
+  if (html.includes('challenge-form')) return 'challenge-form';
   return null;
 }
 
@@ -218,124 +241,152 @@ export async function searchDuckDuckGo(query, opts = {}) {
 
   // opts may come straight off an HTTP/MCP body, so only trust real signals.
   const signal = opts.signal instanceof AbortSignal ? opts.signal : null;
+  const traceAt = Date.now();
+  const marks = [];
+  const mark = (label) => marks.push(`${label}+${Date.now() - traceAt}`);
   await rateLimitWait(signal);
+  mark('rate-limit');
   const encoded = encodeURIComponent(query);
 
   // The ladder spans three DuckDuckGo hosts, so proxy and no-proxy resolution gets
   // the zone origin rather than one specific host that may not be visited first.
-  return await opts.browserPool.withPage({
-    proxyProfile,
-    url: 'https://duckduckgo.com/',
-    closeDelayMs: [1500, 4000],
-    signal
-  }, async (page) => {
-    // Small random settle so the page "loads" like a human visit before closing —
-    // but only while nobody else is queued for a page. On a busy low-power device
-    // this 0.8-2.5s plus the post-parse "glance" is pure queue delay: the SERP is
-    // already parsed and the next client is idling. BROWSER_SIMULATE_BROWSING=false
-    // removes them entirely. It belongs to the first visit only: once an endpoint
-    // has failed, paying it again per attempt would multiply the exact queue delay
-    // this guard exists to avoid.
-    const contended = typeof opts.browserPool.isContended === 'function' && opts.browserPool.isContended();
-    const order = endpointOrder();
-    const attempts = (contended ? idleOrderToContended(order) : order).map((id) => ENDPOINTS[id](encoded));
+  try {
+    const out = await opts.browserPool.withPage({
+      proxyProfile,
+      url: 'https://duckduckgo.com/',
+      closeDelayMs: [1500, 4000],
+      signal
+    }, async (page) => {
+      mark('page');
+      // Small random settle so the page "loads" like a human visit before closing —
+      // but only while nobody else is queued for a page. On a busy low-power device
+      // this 0.8-2.5s plus the post-parse "glance" is pure queue delay: the SERP is
+      // already parsed and the next client is idling. BROWSER_SIMULATE_BROWSING=false
+      // removes them entirely. It belongs to the first visit only: once an endpoint
+      // has failed, paying it again per attempt would multiply the exact queue delay
+      // this guard exists to avoid.
+      const contended = typeof opts.browserPool.isContended === 'function' && opts.browserPool.isContended();
+      const order = endpointOrder();
+      const attempts = (contended ? idleOrderToContended(order) : order).map((id) => ENDPOINTS[id](encoded));
 
-    const tried = [];
-    const blocks = [];
-    const errors = [];
-    const empties = [];
-    for (const attempt of attempts) {
-      const remaining = signalRemainingMs(signal);
-      if (remaining !== null && remaining < MIN_ATTEMPT_BUDGET_MS) break;
-      const baseTimeout = opts.timeoutMs || CONFIG.browserTimeoutMs || 45000;
-      const timeout = remaining === null ? baseTimeout : Math.max(1000, Math.min(baseTimeout, remaining));
+      const tried = [];
+      const blocks = [];
+      const errors = [];
+      const empties = [];
+      for (const attempt of attempts) {
+        const remaining = signalRemainingMs(signal);
+        if (remaining !== null && remaining < MIN_ATTEMPT_BUDGET_MS) break;
+        const baseTimeout = opts.timeoutMs || CONFIG.browserTimeoutMs || 45000;
+        const timeout = remaining === null ? baseTimeout : Math.max(1000, Math.min(baseTimeout, remaining));
 
-      tried.push(attempt.id);
-      let html = '';
-      // The status/emptiness/challenge classification below runs after a navigation
-      // that threw as well, so the status cannot be scoped inside the try.
-      let status = null;
-      try {
-        const response = await page.goto(attempt.url, { waitUntil: 'domcontentloaded', timeout });
-        if (attempt === attempts[0] && !contended) await page.waitForTimeout(randomDelay(800, 2500));
-        if (attempt.waitFor) {
-          // The main SERP paints its results after load. Give it a bounded head start
-          // and then parse whatever is there anyway: a slow render should fall through
-          // to the next endpoint, not spend the remaining budget on a selector.
+        tried.push(attempt.id);
+        let html = '';
+        // The status/emptiness/challenge classification below runs after a navigation
+        // that threw as well, so the status cannot be scoped inside the try.
+        let status = null;
+        try {
+          const response = await page.goto(attempt.url, { waitUntil: 'domcontentloaded', timeout });
+          mark(`${attempt.id}:goto`);
+          if (attempt === attempts[0] && !contended) await page.waitForTimeout(randomDelay(800, 2500));
+          mark(`${attempt.id}:settle`);
+          if (attempt.waitFor) {
+            // The main SERP paints its results after load. Give it a bounded head start
+            // and then parse whatever is there anyway: a slow render should fall through
+            // to the next endpoint, not spend the remaining budget on a selector.
+            try {
+              await page.waitForSelector?.(attempt.waitFor, { timeout: Math.max(1000, Math.min(8000, timeout - 1000)) });
+            } catch {}
+            mark(`${attempt.id}:selector`);
+          }
+          status = typeof response?.status === 'function' ? response.status() : null;
+          html = await page.content();
+          mark(`${attempt.id}:content(${html.length})`);
+        } catch (err) {
+          // A cancelled or pool-killed task must not be swallowed by the ladder.
+          if (signal?.aborted || err?.code === 'ABORTED' || err?.code === 'PAGE_TASK_TIMEOUT') throw err;
+          // A slow or unreachable endpoint is a reason to try the next shape, not to
+          // fail the engine: the main site is the heaviest of the three and the first
+          // to time out on a weak device, while /html is a static page behind the same
+          // browser. The block/empty classifications below still need a body, so record
+          // the failure and move on.
+          // Playwright call-log tails are multi-line; the engine message carries all three
+          // hops, so only the first line of each failure belongs there.
+          errors.push(`${attempt.id} ${String(err?.message || err).split('\n')[0]}`);
+          continue;
+        }
+
+        const block = serpBlockSignal(status, html);
+        if (block) {
+          blocks.push(`${attempt.id} ${block}`);
+          continue;
+        }
+        const results = attempt.parse(html, limit);
+        mark(`${attempt.id}:parse(${results.length})`);
+        if (results.length === 0) {
+          empties.push(attempt.id);
+          continue;
+        }
+
+        // Brief human-like glance before the pool closes the page.
+        if (!contended) {
           try {
-            await page.waitForSelector?.(attempt.waitFor, { timeout: Math.max(1000, Math.min(8000, timeout - 1000)) });
+            await page.mouse.wheel(0, randomDelay(120, 400));
+            await page.waitForTimeout(randomDelay(400, 1400));
           } catch {}
         }
-        status = typeof response?.status === 'function' ? response.status() : null;
-        html = await page.content();
-      } catch (err) {
-        // A cancelled or pool-killed task must not be swallowed by the ladder.
-        if (signal?.aborted || err?.code === 'ABORTED' || err?.code === 'PAGE_TASK_TIMEOUT') throw err;
-        // A slow or unreachable endpoint is a reason to try the next shape, not to
-        // fail the engine: the main site is the heaviest of the three and the first
-        // to time out on a weak device, while /html is a static page behind the same
-        // browser. The block/empty classifications below still need a body, so record
-        // the failure and move on.
-        // Playwright call-log tails are multi-line; the engine message carries all three
-        // hops, so only the first line of each failure belongs there.
-        errors.push(`${attempt.id} ${String(err?.message || err).split('\n')[0]}`);
-        continue;
+        mark(`${attempt.id}:glance`);
+        return results;
       }
 
-      const block = serpBlockSignal(status, html);
-      if (block) {
-        blocks.push(`${attempt.id} ${block}`);
-        continue;
+      // Nothing was navigated: the caller deadline was already too close to start a
+      // page. Calling that a parse failure would invent an outage the engine never had;
+      // it is congestion/timeout, which is what the caller has to act on.
+      if (!tried.length) {
+        if (signal?.aborted) throw abortError(signal, 'DuckDuckGo aborted before any endpoint was tried');
+        throw new SearchEngineError(
+          'ENGINE_TIMEOUT',
+          `DuckDuckGo was not attempted: under ${MIN_ATTEMPT_BUDGET_MS}ms of budget left`,
+          { engine: 'duckduckgo', retry_hint: 'Raise ENGINE_TIMEOUT_MS/the tool timeout, or let another engine answer while the page pool is busy.' }
+        );
       }
-      const results = attempt.parse(html, limit);
-      if (results.length === 0) {
-        empties.push(attempt.id);
-        continue;
+      // A block is reported as a block even when a later endpoint merely came back
+      // empty: the rate limit is the cause, and "no parseable results" reads like
+      // selector rot, which sends the next reader hunting for a broken parser.
+      const emptiesText = empties.map((id) => `${id} returned a page with no parseable results`);
+      const detail = `${tried.join(' -> ')}: ${[...blocks, ...errors, ...emptiesText].join('; ')}`;
+      if (blocks.length) {
+        throw new SearchEngineError(
+          'ENGINE_BLOCKED',
+          `DuckDuckGo blocked in Chromium (${detail})`,
+          {
+            engine: 'duckduckgo',
+            endpoints_tried: tried,
+            retry_hint: 'DuckDuckGo soft-blocks by IP/fingerprint and it clears on its own: wait a minute, or let another engine answer by dropping duckduckgo from engines[]. A shared or datacenter proxy exit triggers it far sooner than a direct one - engine_proxies can pin duckduckgo to a different profile.'
+          }
+        );
       }
-
-      // Brief human-like glance before the pool closes the page.
-      if (!contended) {
-        try {
-          await page.mouse.wheel(0, randomDelay(120, 400));
-          await page.waitForTimeout(randomDelay(400, 1400));
-        } catch {}
-      }
-      return results;
-    }
-
-    // Nothing was navigated: the caller deadline was already too close to start a
-    // page. Calling that a parse failure would invent an outage the engine never had;
-    // it is congestion/timeout, which is what the caller has to act on.
-    if (!tried.length) {
-      if (signal?.aborted) throw abortError(signal, 'DuckDuckGo aborted before any endpoint was tried');
       throw new SearchEngineError(
-        'ENGINE_TIMEOUT',
-        `DuckDuckGo was not attempted: under ${MIN_ATTEMPT_BUDGET_MS}ms of budget left`,
-        { engine: 'duckduckgo', retry_hint: 'Raise ENGINE_TIMEOUT_MS/the tool timeout, or let another engine answer while the page pool is busy.' }
+        'SERP_PARSE_FAILED',
+        empties.length
+          ? `DuckDuckGo returned no parseable results in Chromium (${detail})`
+          : `DuckDuckGo SERP navigations failed in Chromium (${detail})`,
+        { engine: 'duckduckgo', endpoints_tried: tried, retry_hint: 'Each endpoint parses independently, so a simultaneous markup change is unlikely - check the browser session and the exit IP first.' }
       );
+    });
+    mark('teardown');
+    // A normal search is over in 3-8s, so only a slow one is worth a log line. The
+    // phases are what separates "the SERP was slow" from "the browser held the page
+    // for a minute after the results were already parsed".
+    const totalMs = Date.now() - traceAt;
+    if (totalMs >= SLOW_TRACE_MS) console.log(`[ddg] "${query}" slow ${totalMs}ms ${marks.join(' ')}`);
+    return out;
+  } catch (err) {
+    // When the engine deadline fires, this trace is the only record of how far the
+    // ladder got; it rides along in failures[].details.phases for the client.
+    if (err && typeof err === 'object') {
+      err.details = { ...(err.details || {}), phases: marks };
     }
-    // A block is reported as a block even when a later endpoint merely came back
-    // empty: the rate limit is the cause, and "no parseable results" reads like
-    // selector rot, which sends the next reader hunting for a broken parser.
-    const emptiesText = empties.map((id) => `${id} returned a page with no parseable results`);
-    const detail = `${tried.join(' -> ')}: ${[...blocks, ...errors, ...emptiesText].join('; ')}`;
-    if (blocks.length) {
-      throw new SearchEngineError(
-        'ENGINE_BLOCKED',
-        `DuckDuckGo blocked in Chromium (${detail})`,
-        {
-          engine: 'duckduckgo',
-          endpoints_tried: tried,
-          retry_hint: 'DuckDuckGo soft-blocks by IP/fingerprint and it clears on its own: wait a minute, or let another engine answer by dropping duckduckgo from engines[]. A shared or datacenter proxy exit triggers it far sooner than a direct one - engine_proxies can pin duckduckgo to a different profile.'
-        }
-      );
-    }
-    throw new SearchEngineError(
-      'SERP_PARSE_FAILED',
-      empties.length
-        ? `DuckDuckGo returned no parseable results in Chromium (${detail})`
-        : `DuckDuckGo SERP navigations failed in Chromium (${detail})`,
-      { engine: 'duckduckgo', endpoints_tried: tried, retry_hint: 'Each endpoint parses independently, so a simultaneous markup change is unlikely - check the browser session and the exit IP first.' }
-    );
-  });
+    console.log(`[ddg] "${query}" failed after ${Date.now() - traceAt}ms: ${err?.code || 'ERR'} ${marks.join(' ')}`);
+    throw err;
+  }
 }

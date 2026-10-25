@@ -335,22 +335,59 @@ test('session-context cap skips busy contexts instead of killing a running task'
 test('a page whose close() hangs still releases the slot within the teardown budget', async () => {
   const pool = newPool();
   hangCloses = true;
-  const hung = pool.withPage({}, async () => 'hung');
+  let finishTask;
+  const taskGate = new Promise((resolve) => { finishTask = resolve; });
+  const hung = pool.withPage({}, async () => { await taskGate; return 'hung'; });
   await tick(30);
   assert.strictEqual(pool._activePageCount, 1, 'the running task holds the slot');
-  hangCloses = false;
+  // Queue the next client while the task is still running, then let the task end, so
+  // the waiter's clock and the teardown clock start together. Measuring from 30ms into
+  // the teardown left only ~20ms of slack above the lower bound, which flaked on a
+  // loaded test run even though the slot was correctly held for the whole budget.
   const startedAt = Date.now();
-  const next = await Promise.race([
-    pool.withPage({}, async () => 'next').then((value) => ({ value, waited: Date.now() - startedAt })),
-    tick(1500).then(() => null)
-  ]);
-  assert.ok(next, 'the queued client never got the slot back');
-  assert.strictEqual(next.value, 'next');
-  assert.ok(next.waited >= 150, `slot released early, before the teardown budget (${next.waited}ms)`);
-  assert.ok(next.waited < 1200, `teardown is not bounded, waited ${next.waited}ms`);
+  const next = pool.withPage({}, async () => 'next').then((value) => ({ value, waited: Date.now() - startedAt }));
+  await tick(20);
+  assert.strictEqual(pool._pageWaiters.length, 1, 'the next client is actually queued');
+  finishTask();
+  const settled = await Promise.race([next, tick(1500).then(() => null)]);
+  hangCloses = false;
+  assert.ok(settled, 'the queued client never got the slot back');
+  assert.strictEqual(settled.value, 'next');
+  assert.ok(settled.waited >= 150, `slot released early, before the teardown budget (${settled.waited}ms)`);
+  assert.ok(settled.waited < 1200, `teardown is not bounded, waited ${settled.waited}ms`);
   assert.strictEqual(await hung, 'hung');
   assert.strictEqual(pool._activePageCount, 0, 'no slot leaked');
   assert.strictEqual(pool._pageWaiters.length, 0);
+  await pool.close();
+});
+
+// The same failure mode one layer up, and the one that actually bit DuckDuckGo: the
+// human-like linger calls hover(), which inherits the page default timeout (45s in
+// production) while it waits for actionability. A sticky header over the results makes
+// that wait run to the end, so a cosmetic 1.5-4s linger kept the page slot for ~50s after
+// the SERP had already been parsed: the caller got ENGINE_TIMEOUT on a working query and
+// the next client got PAGE_BUSY. The linger must be bounded by the teardown budget.
+test('a linger action that never resolves cannot hold the slot past the teardown budget', async () => {
+  const pool = newPool();
+  const realRandom = Math.random;
+  // 0.1 lands in the "scroll down" branch, so the hung action is the first one taken.
+  Math.random = () => 0.1;
+  try {
+    let wheelStarted = false;
+    const startedAt = Date.now();
+    const page = await pool.withPage({ closeDelayMs: [5000, 5000] }, async (p) => {
+      p.mouse.wheel = () => { wheelStarted = true; return new Promise(() => {}); };
+      return p;
+    });
+    const waited = Date.now() - startedAt;
+    assert.strictEqual(wheelStarted, true, 'the linger started and hung on its first action');
+    assert.ok(waited < 1200, `the hung linger was not bounded (${waited}ms)`);
+    assert.strictEqual(page.closed, true, 'teardown went on to close the page');
+    assert.strictEqual(pool._activePageCount, 0, 'no slot leaked');
+    assert.strictEqual(pool._pageWaiters.length, 0);
+  } finally {
+    Math.random = realRandom;
+  }
   await pool.close();
 });
 

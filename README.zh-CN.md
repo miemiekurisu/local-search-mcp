@@ -365,9 +365,15 @@ curl -i http://localhost:8765/health
   `SHUTDOWN_STEP_TIMEOUT_MS` 约束：卡死的 `page.close()` 或一直不断开的 SSE 客户端
   曾让 `pool.close()`/`server.close()` 永不返回，进程退不出去就等于整份 Chromium 常驻。
 - 有人排队时跳过关页前的「拟人停留」（`BROWSER_KEEP_LINGER_UNDER_LOAD=true` 可恢复），
-  同时跳过可选的拟人等待动作。
+  同时跳过可选的拟人等待动作。停留本身也受关页收尾预算约束，其中每个动作都被剩余预算
+  限时：`hover()` 过去会继承页面默认超时（45 秒）去等可操作性，于是搜索结果被吸顶条
+  遮住时，1.5-4 秒的装饰性停留会变成约 50 秒的收尾。结果是查询早已解析完成，引擎却因
+  自身 20 秒截止报 `ENGINE_TIMEOUT`（正常查询被读成引擎故障），页面槽位还被占住足够久，
+  下一个客户端拿到 `PAGE_BUSY`。
 - DuckDuckGo 在一个槽位内走端点阶梯，而不是只信单个 URL；它也不会启动一跳注定跑不完的导航：
-  宁可上报 `ENGINE_TIMEOUT`，也不先占住槽位、再报告一个并非自己造成的解析失败。
+  宁可上报 `ENGINE_TIMEOUT`，也不先占住槽位、再报告一个并非自己造成的解析失败。慢查询或
+  失败会打一行 `[ddg]` 日志，带各阶段耗时（`DUCKDUCKGO_TRACE_SLOW_MS`，默认 5000），
+  同样这些阶段也会放进 `failures[].details.phases`，从而把「引擎超时」和「SERP 慢」区分开。
 - 会话 context 按 LRU 驱逐，且绝不驱逐正在执行任务的 context，
   因此并发客户端下 `MAX_SESSION_CONTEXTS=1` 也是安全的。
 - 空闲的 `/mcp-stream`、`/sse` 会话在 `SESSION_IDLE_TTL_MS` 后回收。

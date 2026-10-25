@@ -45,7 +45,17 @@ class SimPage {
   async waitForTimeout() {}
   locator() {
     const page = this;
-    return { count: async () => page.links.length, nth: () => ({ hover: async () => { page.actions.push('hover'); } }) };
+    return {
+      count: async () => page.links.length,
+      nth: () => ({
+        hover: async (opts) => {
+          page.actions.push('hover');
+          // The pool has to pass the remaining linger budget: without it Playwright
+          // falls back to the page default timeout (45s) for actionability.
+          page.lastHoverTimeout = opts?.timeout;
+        }
+      })
+    };
   }
 }
 
@@ -147,6 +157,9 @@ test('simulateBrowsing covers wheel/move/hover/click branches via planned rolls'
   assert.ok(joined.includes('wheel:0'), brief);
   assert.ok(joined.includes('move'), brief);
   assert.ok(joined.includes('hover'), brief);
+  const hoverTimeout = pages.filter(Boolean).map(p => p.lastHoverTimeout).find(v => v !== undefined);
+  assert.ok(typeof hoverTimeout === 'number' && hoverTimeout > 0 && hoverTimeout <= 1200,
+    `hover must be bounded by the remaining linger budget, got ${hoverTimeout}`);
   assert.ok(joined.includes('click:1'), brief, 'single-click branch');
   await pool.close();
 });

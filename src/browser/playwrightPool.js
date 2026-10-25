@@ -280,13 +280,25 @@ async function boundedValue(step, ms, fallback = null) {
 // over links, and clicking neutral page margins. Makes open/close cadence look
 // organic and helps avoid bot detection. Duration bounded by caller's
 // closeDelayMs; actions are randomized and scaled down on low-power (ARM) devices.
+//
+// Every action that can auto-wait is bounded by what is left of that duration. Without
+// it hover() falls back to the page default timeout (CONFIG.browserTimeoutMs, 45s)
+// while it waits for actionability -- a sticky header over the results is enough to
+// make a SERP link permanently "unstable" -- so a 1.5-4s cosmetic linger becomes a ~50s
+// teardown. The engine deadline then fires on a search whose results were parsed
+// seconds earlier (a bogus ENGINE_TIMEOUT on a working query) and the page slot stays
+// occupied long enough for the next client to be told PAGE_BUSY.
 async function simulateBrowsing(page, durationMs) {
   if (!BROWSER_SIMULATE_BROWSING || !durationMs || !page || page.isClosed()) return;
-  const start = Date.now();
+  const deadline = Date.now() + durationMs;
   let y = 0;
   const maxY = 5000;
   try {
-    while (Date.now() - start < durationMs) {
+    while (true) {
+      // One clock read per iteration; the pause below is derived from it, so a slow
+      // action can never stretch the linger past its own deadline.
+      const left = deadline - Date.now();
+      if (left <= 0) break;
       if (page.isClosed()) break;
       const roll = Math.random();
       try {
@@ -308,7 +320,9 @@ async function simulateBrowsing(page, durationMs) {
           const links = page.locator('a[href]');
           const n = await links.count();
           if (n > 0) {
-            await links.nth(Math.floor(Math.random() * Math.min(n, 20))).hover().catch(() => {});
+            await links.nth(Math.floor(Math.random() * Math.min(n, 20)))
+              .hover({ timeout: Math.max(1, left) })
+              .catch(() => {});
           }
         } else {
           // click a neutral page-margin area (avoid link hotspots / popups)
@@ -319,9 +333,12 @@ async function simulateBrowsing(page, durationMs) {
       } catch {
         // any per-action failure is fine; keep the loop alive
       }
-      const pause = BROWSER_SCROLL_DELAY_MIN_MS +
-        Math.floor(Math.random() * (BROWSER_SCROLL_DELAY_MAX_MS - BROWSER_SCROLL_DELAY_MIN_MS));
-      await page.waitForTimeout(pause);
+      const pause = Math.min(
+        BROWSER_SCROLL_DELAY_MIN_MS +
+          Math.floor(Math.random() * (BROWSER_SCROLL_DELAY_MAX_MS - BROWSER_SCROLL_DELAY_MIN_MS)),
+        left
+      );
+      if (pause > 0) await page.waitForTimeout(pause);
     }
   } catch {
     // page may have closed mid-simulation; ignore
@@ -1695,7 +1712,17 @@ export class PlaywrightPool {
               maxMs = Math.max(minMs, Math.floor(closeDelayMs * 1.4));
             }
             const lingerMs = minMs + Math.floor(Math.random() * (maxMs - minMs + 1));
-            await simulateBrowsing(page, lingerMs);
+            // The linger is cosmetic: it may spend what is left of the teardown budget
+            // after the close's reserve, and nothing more. Before this bound a stalled
+            // human-like action could hold the page slot for tens of seconds, which is
+            // exactly the delay the next queued client pays for.
+            const lingerBudgetMs = Math.max(0, teardownMs() - closeFloorMs);
+            if (lingerBudgetMs > 0) {
+              await boundedTeardown(
+                simulateBrowsing(page, Math.min(lingerMs, lingerBudgetMs)),
+                lingerBudgetMs
+              );
+            }
           }
           // Navigate to about:blank to stop all JS execution and abort any
           // in-flight requests before closing. This prevents hangs from

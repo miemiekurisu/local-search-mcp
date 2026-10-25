@@ -8,12 +8,22 @@ import assert from 'node:assert';
 
 const { searchDuckDuckGo } = await import('../src/engines/duckduckgo_http.js');
 const DDG_HTML = '<div class="result"><a class="result__a" href="https://html.example.com/1">Html One</a><div class="result__snippet">html snippet</div></div>';
+// What the no-JS endpoint returns alongside organic results: sponsored blocks carrying
+// an ad-redirect href that would otherwise be served as a destination URL.
+const DDG_HTML_WITH_AD = '<div class="result result--ad"><a class="result__a" href="//duckduckgo.com/y.js?ad_provider=bing">Sponsored</a>' +
+  '<div class="result__snippet">ad snippet</div></div>' +
+  '<div class="result result--ad--small web-result"><a class="result__a" href="//duckduckgo.com/y.js?ad_provider=bing">Sponsored small</a></div>' +
+  DDG_HTML;
 const DDG_LITE = '<table><tr><td><a class="result-link" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Flite.example.com%2F1%3Futm_source%3Dddg">Lite One</a></td></tr>' +
   '<tr><td class="result-snippet">lite snippet</td></tr>' +
   '<tr><td><a class="result-link" href="https://lite.example.com/2">Lite Two</a></td></tr>' +
   '<tr><td class="result-snippet">lite snippet two</td></tr></table>';
 const DDG_MAIN = '<article><h2><a data-testid="result-title-a" href="https://main.example.com/1">Main One</a></h2><div data-result="snippet">main snippet</div></article>' +
   '<article><h2><a data-testid="result-title-a" href="https://main.example.com/2">Main Two</a></h2><div data-result="snippet">main snippet two</div></article>';
+// The main SERP carries sponsored articles in the same shape as organic ones; only the
+// y.js href gives them away.
+const DDG_MAIN_WITH_AD = '<article><h2><a data-testid="result-title-a" href="https://duckduckgo.com/y.js?ad_domain=shop.example&ad_provider=bing">Sponsored</a></h2>' +
+  '<div data-result="snippet">ad snippet</div></article>' + DDG_MAIN;
 // What a shared egress IP gets back when DuckDuckGo soft-blocks it: a challenge page on
 // HTTP 200 or 202, which a status check alone never catches.
 const DDG_CHALLENGE = '<html><body><div class="anomaly-modal"><p>Unfortunately, bots use DuckDuckGo too.</p>' +
@@ -54,6 +64,16 @@ test('a blocked main SERP falls through to the static endpoints', async () => {
   assert.deepStrictEqual(pool.navs.map(hop), ['main', 'html']);
   assert.strictEqual(results[0].url, 'https://html.example.com/1');
 });
+test('sponsored blocks are not organic results', async () => {
+  const pool = scriptedPool({ contentFor: (url) => (onHtml(url) ? DDG_HTML_WITH_AD : DDG_CLEAN) });
+  const results = await searchDuckDuckGo('q', { browserPool: pool, limit: 5 });
+  assert.deepStrictEqual(results.map((r) => r.url), ['https://html.example.com/1'], 'the two result--ad blocks are skipped');
+});
+test('main SERP sponsored articles are not organic results', async () => {
+  const pool = scriptedPool({ contentFor: (url) => (onMain(url) ? DDG_MAIN_WITH_AD : DDG_CLEAN) });
+  const results = await searchDuckDuckGo('q', { browserPool: pool, limit: 5 });
+  assert.deepStrictEqual(results.map((r) => r.url), ['https://main.example.com/1', 'https://main.example.com/2'], 'the y.js ad link is skipped');
+});
 test('lite results keep their snippets and lose the redirect', async () => {
   const pool = scriptedPool({ contentFor: (url) => (onLite(url) ? DDG_LITE : DDG_CLEAN) });
   const results = await searchDuckDuckGo('q', { browserPool: pool, limit: 5 });
@@ -78,6 +98,14 @@ test('an HTTP 202 with an innocent body is still a block', async () => {
   const err = await failure(searchDuckDuckGo('q', { browserPool: pool }));
   assert.strictEqual(err.code, 'ENGINE_BLOCKED', 'a 2xx challenge must not read as selector rot');
   assert.match(err.message, /HTTP 202/);
+});
+test('a 200 challenge is recognised by its form when the modal class changes', async () => {
+  const pool = scriptedPool({
+    contentFor: () => '<html><body><form id="challenge-form" action="//duckduckgo.com/anomaly.js"></form></body></html>'
+  });
+  const err = await failure(searchDuckDuckGo('q', { browserPool: pool }));
+  assert.strictEqual(err.code, 'ENGINE_BLOCKED', 'a challenge body with no result list must not read as selector rot');
+  assert.match(err.message, /challenge-form/);
 });
 test('a navigation failure on one endpoint tries the next', async () => {
   const pool = scriptedPool({
