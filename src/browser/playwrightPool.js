@@ -77,6 +77,12 @@ const MIN_AWAITABLE_STEP_MS = envInt('MIN_AWAITABLE_STEP_MS', 250, 0);
 // Cap on the protocol round trips the sweep makes on a wedged page's behalf. A
 // browser that cannot answer these is a browser we are about to lose anyway.
 const PAGE_PROTOCOL_TIMEOUT_MS = envInt('PAGE_PROTOCOL_TIMEOUT_MS', 2000, 100);
+// Opening a page and creating a browser context are protocol round trips too. On a
+// starved container either can stop answering while the caller still holds a page
+// slot; without a bound the slot is never handed back and every later request queues
+// behind it. The late object is closed by the caller when it finally appears.
+const PAGE_CREATE_TIMEOUT_MS = envInt('PAGE_CREATE_TIMEOUT_MS', 15000, 500);
+const PAGE_CONTEXT_TIMEOUT_MS = envInt('PAGE_CONTEXT_TIMEOUT_MS', 30000, 500);
 // An entry the sweep cannot retire at all (no protocol session, or the tab happens to
 // be the last one in the browser) leaves the ledger after this long.
 const PAGE_LEDGER_MAX_MS = envInt('PAGE_LEDGER_MAX_MS', 120000, 5000);
@@ -164,6 +170,10 @@ function envInt(name, fallback, min) {
   const n = Number(process.env[name]);
   if (!Number.isFinite(n)) return fallback;
   return Math.max(min, Math.floor(n));
+}
+
+function shutdownError() {
+  return Object.assign(new Error('browser pool shutting down'), { code: 'SHUTDOWN' });
 }
 
 function sleep(ms) {
@@ -273,6 +283,35 @@ async function boundedValue(step, ms, fallback = null) {
     })
   ]).finally(() => clearTimeout(timer));
   return value === undefined ? fallback : value;
+}
+
+// A bounded operation that must report why it stopped waiting. Unlike boundedValue,
+// this rejects on timeout (or caller abort), so a page slot can be released with a
+// diagnostic instead of silently continuing against a half-created resource.
+function boundedCall(step, ms, { code = 'BROWSER_OPERATION_TIMEOUT', label = 'browser operation', signal = null } = {}) {
+  if (signal?.aborted) return Promise.reject(abortError(signal));
+  let timer;
+  let onAbort = null;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      reject(Object.assign(new Error(`${label} timed out after ${ms}ms`), {
+        code,
+        details: { timeout_ms: ms }
+      }));
+    }, ms);
+    if (timer.unref) timer.unref();
+  });
+  const racers = [Promise.resolve(step), timeout];
+  if (signal) {
+    racers.push(new Promise((_, reject) => {
+      onAbort = () => reject(abortError(signal));
+      signal.addEventListener('abort', onAbort, { once: true });
+    }));
+  }
+  return Promise.race(racers).finally(() => {
+    clearTimeout(timer);
+    if (signal && onAbort) signal.removeEventListener('abort', onAbort);
+  });
 }
 
 // Simulate human browsing before closing a page: multi-step scrolling (with the
@@ -545,8 +584,9 @@ export class PlaywrightPool {
     this._ownedPages = new Map();
     // Pages that were already open when we attached to a context: somebody else's.
     this._foreignPages = new WeakSet();
-    // targetId -> when we opened it. Target ids survive a dropped CDP connection, Page
-    // objects do not, and only the ids let a re-attach tell our leftovers from a human's.
+    // targetId -> { recordedAt, kind }. Target ids survive a dropped CDP connection,
+    // Page objects do not, and only the ids let a re-attach tell our leftovers from a
+    // human's. The kind decides whether a re-attached tab may be reclaimed.
     this._ourTargetIds = new Map();
     // Unattributable blank tabs waiting to be proven abandoned.
     this._strayPages = new Map();
@@ -563,6 +603,12 @@ export class PlaywrightPool {
     // Set by close(): a sweep scheduled just before shutdown must not run against a
     // browser that is being torn down, and must not re-arm its own timer.
     this._shuttingDown = false;
+    // Creation calls that have not answered yet. close() drains these for a bounded
+    // moment so a page/context materialising during shutdown is adopted and retired
+    // instead of appearing after the final target sweep.
+    this._pendingCreations = new Set();
+    // Protocol/context cleanup started by a page that arrived during shutdown.
+    this._shutdownCleanup = new Set();
     this._reapTimer = null;
     this._reapDelayMs = 0;
     // Cached browser-level DevTools session, only ever used to retire a wedged tab.
@@ -578,6 +624,7 @@ export class PlaywrightPool {
   }
 
   async getBrowser() {
+    if (this._shuttingDown) throw shutdownError();
     if (USE_EXISTING_CHROME) {
       if (this.connectedBrowser && !browserIsConnected(this.connectedBrowser)) {
         this.resetConnectedBrowser('CDP connection is no longer active');
@@ -612,7 +659,11 @@ export class PlaywrightPool {
     this.searchContext = null;
     this.sessionPages.clear();
     this.hydratedSharedSessions.clear();
-    // The browser is gone, so every page we tracked went with it.
+    // Retire parked pages while their ledger entries (and therefore their target ids)
+    // are still available. After the clear below, a close that wedges would leave a
+    // protected target id behind with no way for the reconnect sweep to reclaim it.
+    this._resetKeptPages();
+    // The browser connection is gone, so every Page object we tracked went with it.
     this._ownedPages.clear();
     this._strayPages.clear();
     this._strayAttempts.clear();
@@ -622,12 +673,15 @@ export class PlaywrightPool {
     this._foreignPages = new WeakSet();
     // The protocol session belongs to the connection that is gone.
     this._browserCdp = null;
-    this._resetKeptPages();
   }
 
-  async _resetKeptPages() {
-    for (const entry of [...this._keptPages.values()]) this._retireKeptEntry(entry);
+  async _resetKeptPages(timeoutMs = Math.max(PAGE_TEARDOWN_TIMEOUT_MS, PAGE_CLOSE_MIN_TEARDOWN_MS)) {
+    const entries = [...this._keptPages.values()];
     this._keptPages.clear();
+    await Promise.all(entries.map(async (entry) => {
+      this._retireKeptEntry(entry, { closeContext: false });
+      if (entry.ownsContext && timeoutMs > 0) await this._closeContextBounded(entry.context, timeoutMs);
+    }));
   }
 
   async resolveCdpEndpoint() {
@@ -717,6 +771,135 @@ export class PlaywrightPool {
     return options;
   }
 
+  _trackPendingCreation(pending) {
+    this._pendingCreations.add(pending);
+    pending.then(
+      () => this._pendingCreations.delete(pending),
+      () => this._pendingCreations.delete(pending)
+    );
+  }
+
+  async _settlePendingCreations(timeoutMs) {
+    const pending = [...this._pendingCreations];
+    if (pending.length === 0 || timeoutMs <= 0) return;
+    await boundedTeardown(Promise.allSettled(pending), timeoutMs);
+  }
+
+  _noteShutdownCleanup(work) {
+    if (!work || typeof work.then !== 'function') return;
+    const pending = Promise.resolve(work).catch(() => {});
+    this._shutdownCleanup.add(pending);
+    pending.finally(() => this._shutdownCleanup.delete(pending));
+  }
+
+  async _drainShutdownCleanup(timeoutMs) {
+    const pending = [...this._shutdownCleanup];
+    if (pending.length === 0 || timeoutMs <= 0) return;
+    await boundedTeardown(Promise.allSettled(pending), timeoutMs);
+  }
+
+  _retireLateContext(context) {
+    if (!context) return;
+    this._noteShutdownCleanup(this._closeContextBounded(context, PAGE_CONTEXT_TIMEOUT_MS));
+  }
+
+  async _newContextBounded(factory, label) {
+    if (this._shuttingDown) throw shutdownError();
+    const pending = Promise.resolve().then(factory);
+    this._trackPendingCreation(pending);
+    let retired = false;
+    try {
+      const context = await boundedCall(pending, PAGE_CONTEXT_TIMEOUT_MS, {
+        code: 'PAGE_CONTEXT_TIMEOUT',
+        label
+      });
+      if (this._shuttingDown) {
+        retired = true;
+        this._retireLateContext(context);
+        throw shutdownError();
+      }
+      return context;
+    } catch (err) {
+      if (!retired) {
+        // A context that appears after we stopped waiting has no owner. Close it
+        // rather than leaving a whole incognito context resident; during shutdown the
+        // close is part of the bounded cleanup drain instead of an unobserved promise.
+        pending
+          .then((context) => {
+            if (!context) return;
+            if (this._shuttingDown) this._retireLateContext(context);
+            else this._closeContextBounded(context, PAGE_CONTEXT_TIMEOUT_MS).catch(() => {});
+          })
+          .catch(() => {});
+      }
+      throw err;
+    }
+  }
+
+  _retireLatePage(page, context, { kind = 'task' } = {}) {
+    if (!page) return;
+    const entry = this._trackPage(page, context, { kind });
+    if (this._shuttingDown) {
+      this._retirePageOnShutdown(page, entry);
+      return;
+    }
+    if (entry) {
+      entry.releasedAt = Date.now();
+      entry.closeAttemptedAt = Date.now();
+    }
+    Promise.resolve(page.close?.()).then(() => this._forgetPage(page)).catch(() => {});
+    this._scheduleReap(PAGE_CLOSE_WEDGE_MS + 250);
+  }
+
+  // During shutdown there is no later sweep to finish a polite close. Ask page.close()
+  // and, in CDP mode, also retire the target; close() waits for the bounded protocol
+  // work below, so a late page cannot outlive the pool.
+  _retirePageOnShutdown(page, entry = this._ownedPages.get(page)) {
+    if (!page) return;
+    if (entry) {
+      if (!entry.releasedAt) entry.releasedAt = Date.now();
+      entry.closeAttemptedAt = Date.now();
+    }
+    Promise.resolve(page.close?.()).then(() => this._forgetPage(page)).catch(() => {});
+    if (!this.connectedBrowser) return;
+    const work = (async () => {
+      const current = this._ownedPages.get(page);
+      if (!current) return;
+      if (!current.targetId) await this._resolvePageTarget(page, current).catch(() => null);
+      if (!current.targetId || !this._ownedPages.has(page)) return;
+      const outcome = await this._closeTargetByCdp(current.targetId).catch(() => 'failed');
+      if (outcome === 'closed' || outcome === 'gone') this._forgetPage(page);
+    })();
+    this._noteShutdownCleanup(work);
+  }
+
+  async _newPageBounded(context, { kind = 'task', signal = null } = {}) {
+    if (this._shuttingDown) throw shutdownError();
+    const pending = Promise.resolve().then(() => context.newPage());
+    this._trackPendingCreation(pending);
+    let page;
+    try {
+      page = await boundedCall(pending, PAGE_CREATE_TIMEOUT_MS, {
+        code: 'PAGE_CREATE_TIMEOUT',
+        label: 'page creation',
+        signal
+      });
+    } catch (err) {
+      // newPage() is not cancellable. If it completes after the timeout, adopt the
+      // tab into the ledger, mark it released, and let close()/the sweep retire it;
+      // otherwise a late page is invisible to every accounting path.
+      pending
+        .then((latePage) => this._retireLatePage(latePage, context, { kind }))
+        .catch(() => {});
+      throw err;
+    }
+    if (this._shuttingDown) {
+      this._retireLatePage(page, context, { kind });
+      throw shutdownError();
+    }
+    return page;
+  }
+
   async getSharedContext() {
     const browser = await this.getBrowser();
     if (this.sharedContext) {
@@ -735,7 +918,7 @@ export class PlaywrightPool {
       this._markForeignPages(this.sharedContext);
       return this.sharedContext;
     }
-    this.sharedContext = await browser.newContext();
+    this.sharedContext = await this._newContextBounded(() => browser.newContext(), 'shared context creation');
     return this.sharedContext;
   }
 
@@ -752,7 +935,7 @@ export class PlaywrightPool {
         this.searchContext = null;
       }
     }
-    this.searchContext = await browser.newContext();
+    this.searchContext = await this._newContextBounded(() => browser.newContext(), 'search context creation');
     return this.searchContext;
   }
 
@@ -768,8 +951,11 @@ export class PlaywrightPool {
   // close() for a page, so a close that never answers leaks the tab (and, in launch
   // mode, the context it owns) for the lifetime of the browser. Marking the ledger is
   // what lets the sweep escalate to a protocol close instead of asking forever.
-  _retireKeptEntry(entry) {
+  _retireKeptEntry(entry, { closeContext = true } = {}) {
     if (!entry) return;
+    // Once TTL/eviction/shutdown/reconnect has retired a parked page it is a normal
+    // task tab again, so a close that wedges can be finished by the sweep.
+    this._setPageTargetKind(entry.page, 'task');
     const tracked = this._ownedPages.get(entry.page);
     if (tracked) {
       if (!tracked.releasedAt) tracked.releasedAt = Date.now();
@@ -777,7 +963,13 @@ export class PlaywrightPool {
       this._scheduleReap(PAGE_CLOSE_WEDGE_MS + 250);
     }
     entry.page.close().catch(() => {});
-    if (entry.ownsContext) entry.context.close().catch(() => {});
+    if (entry.ownsContext && closeContext) {
+      // A launched context owns all of its pages and must not be left resident when
+      // close() wedges. Bounded, but still off the caller's path: eviction runs while
+      // a page slot may be held.
+      const timeoutMs = Math.max(PAGE_TEARDOWN_TIMEOUT_MS, PAGE_CLOSE_MIN_TEARDOWN_MS);
+      this._closeContextBounded(entry.context, timeoutMs).catch(() => {});
+    }
   }
 
   // Both per-session caches are keyed by caller-supplied session keys, so cap how many
@@ -849,11 +1041,17 @@ export class PlaywrightPool {
         cookies = cookies.filter((entry) => domainInScope(entry?.domain, scope));
         origins = origins.filter((entry) => domainInScope(hostOf(entry?.origin), scope));
         if (cookies.length > 0) {
-          cookies = await filterLiveCookies(context, cookies);
+          cookies = await boundedCall(filterLiveCookies(context, cookies), PAGE_CONTEXT_TIMEOUT_MS, {
+            code: 'PAGE_CONTEXT_TIMEOUT',
+            label: 'session cookie inspection'
+          });
         }
       }
       if (cookies.length > 0) {
-        await context.addCookies(cookies);
+        await boundedCall(context.addCookies(cookies), PAGE_CONTEXT_TIMEOUT_MS, {
+          code: 'PAGE_CONTEXT_TIMEOUT',
+          label: 'session cookie restore'
+        });
       }
       // localStorage restore is OFF by default (see RESTORE_LOCALSTORAGE note):
       // opening a page per origin churns dozens of tabs. Bound to MAX_ORIGINS.
@@ -862,22 +1060,30 @@ export class PlaywrightPool {
           if (!originEntry?.origin || !Array.isArray(originEntry.localStorage) || originEntry.localStorage.length === 0) {
             continue;
           }
-          const page = await context.newPage();
+          const page = await this._newPageBounded(context, { kind: 'restore' });
           this._trackPage(page, context, { kind: 'restore' });
           try {
-            await page.goto(originEntry.origin, { waitUntil: 'domcontentloaded', timeout: CONFIG.browserTimeoutMs });
+            await boundedCall(
+              page.goto(originEntry.origin, { waitUntil: 'domcontentloaded', timeout: CONFIG.browserTimeoutMs }),
+              PAGE_CONTEXT_TIMEOUT_MS,
+              { code: 'PAGE_CONTEXT_TIMEOUT', label: 'localStorage restore navigation' }
+            );
             /* c8 ignore start -- body only executes inside the real Chromium page context */
-            await page.evaluate((entries) => {
-              for (const entry of entries) {
-                window.localStorage.setItem(entry.name, entry.value);
-              }
-            }, originEntry.localStorage);
+            await boundedCall(
+              page.evaluate((entries) => {
+                for (const entry of entries) {
+                  window.localStorage.setItem(entry.name, entry.value);
+                }
+              }, originEntry.localStorage),
+              PAGE_CONTEXT_TIMEOUT_MS,
+              { code: 'PAGE_CONTEXT_TIMEOUT', label: 'localStorage restore' }
+            );
             /* c8 ignore stop */
           } catch (err) {
             console.log(`[browser] failed to restore localStorage for ${originEntry.origin}:`, err.message);
           } finally {
             this._markReleased(page);
-            await page.close().catch(() => {});
+            await this._closePageBounded(page, Math.max(PAGE_TEARDOWN_TIMEOUT_MS, PAGE_CLOSE_MIN_TEARDOWN_MS));
           }
         }
       }
@@ -904,12 +1110,13 @@ export class PlaywrightPool {
   // The registry is also the only record of tabs that a *click* produced: Playwright
   // closes the page it created and nothing else, so a tab spawned by a click used to
   // be nobody's business and stayed in the browser for good.
-  _trackPage(page, context, { kind = 'task', task = null } = {}) {
+  _trackPage(page, context, { kind = 'task', task = null, targetId = null, ownerKey = null } = {}) {
     if (!page) return null;
     const entry = {
       page,
       context,
       kind,
+      ownerKey,
       task,
       createdAt: Date.now(),
       releasedAt: 0,
@@ -918,11 +1125,12 @@ export class PlaywrightPool {
       // is the one the sweep is allowed to escalate early.
       closeAttemptedAt: 0,
       // DevTools target behind the page, looked up only when it is actually needed.
-      targetId: null,
+      targetId,
       targetAttemptedAt: 0
     };
     this._ownedPages.set(page, entry);
-    this._rememberPageTarget(page);
+    if (targetId) this._recordPageOwnership(page, targetId);
+    else this._rememberPageTarget(page);
     if (typeof page.on === 'function') {
       page.on('close', () => {
         const gone = this._ownedPages.get(page);
@@ -944,6 +1152,20 @@ export class PlaywrightPool {
     page.on('popup', (child) => {
       this._trackPage(child, context, { kind: 'popup', task });
       this._adoptPopups(child, context, task);
+      // A popup can also be delivered while close() is already draining the pool.
+      // There is no later sweep to catch it then, so retire it immediately instead
+      // of leaving a new tab behind after shutdown has cleared the ledger.
+      if (this._shuttingDown) {
+        this._releasePage(child);
+        return;
+      }
+      // Playwright can deliver the popup event after withPage() has already torn the
+      // task down. The normal teardown closes every popup it can see, so a child that
+      // arrives after that point used to stay on the ledger with releasedAt === 0 --
+      // too young for the sweep and too old for any owner. Treat a finished task like
+      // a closed owner and retire the child immediately; if its close wedges, the
+      // ledger (not the vanished task) is what lets the sweep finish the job.
+      if (task?.finishedAt) this._releasePage(child);
     });
   }
 
@@ -958,23 +1180,82 @@ export class PlaywrightPool {
     this._resolvePageTarget(page, entry)
       .then((targetId) => {
         if (!targetId) return;
-        // Insertion order is age order: the oldest id goes first.
-        if (this._ourTargetIds.size >= PAGE_OWNERSHIP_MAX) {
-          this._ourTargetIds.delete(this._ourTargetIds.keys().next().value);
-        }
-        this._ourTargetIds.set(targetId, Date.now());
+        this._recordPageOwnership(page, targetId);
       })
       .catch(() => {});
+  }
+
+  _recordPageOwnership(page, targetId) {
+    const entry = this._ownedPages.get(page);
+    if (!entry || !targetId) return;
+    let closed = false;
+    try {
+      closed = page.isClosed();
+    } catch {
+      closed = true;
+    }
+    if (closed) return;
+    const existing = this._ourTargetIds.get(targetId);
+    if (existing) {
+      // Re-recording the same target is a refresh, not a new slot. Deleting and
+      // re-inserting keeps the age order, but must not evict an unrelated id first.
+      this._ourTargetIds.delete(targetId);
+    }
+    // Insertion order is age order: the oldest id goes first. Interactive session and
+    // parked pages are pinned deliberately, so they are the last ids we may forget --
+    // dropping one makes the reconnect sweep unable to recognise the tab and turns it
+    // into permanent foreign state. Evict a reclaimable kind first.
+    if (!existing && this._ourTargetIds.size >= PAGE_OWNERSHIP_MAX) {
+      let victim = null;
+      for (const [id, ownership] of this._ourTargetIds) {
+        if (ownership.kind !== 'session' && ownership.kind !== 'kept') {
+          victim = id;
+          break;
+        }
+      }
+      if (!victim) victim = this._ourTargetIds.keys().next().value;
+      this._ourTargetIds.delete(victim);
+    }
+    this._ourTargetIds.set(targetId, {
+      recordedAt: Date.now(),
+      kind: entry.kind,
+      key: entry.ownerKey || null
+    });
+  }
+
+  // Keep the kind and owner key on the cross-connection ownership record. Task pages
+  // can be reclaimed after a reconnect; interactive session/parked pages are re-adopted
+  // under their key so TTL/caps still apply. Retiring one flips it back to task so a
+  // close that wedges cannot leave it protected forever.
+  _setPageTargetKind(page, kind, ownerKey = null) {
+    const entry = this._ownedPages.get(page);
+    if (!entry) return;
+    entry.kind = kind;
+    entry.ownerKey = ownerKey;
+    if (!entry.targetId) return;
+    const ownership = this._ourTargetIds.get(entry.targetId);
+    if (ownership) {
+      ownership.kind = kind;
+      ownership.key = ownerKey;
+    }
   }
 
   // The owner is finished with the page: close it now, and leave it registered so the
   // sweep can retry if that close wedges.
   _releasePage(page) {
     const entry = this._ownedPages.get(page);
-    if (!entry) return;
+    if (!entry) {
+      Promise.resolve(page?.close?.()).catch(() => {});
+      return;
+    }
     if (!entry.releasedAt) entry.releasedAt = Date.now();
     entry.closeAttemptedAt = Date.now();
+    if (this._shuttingDown) {
+      this._retirePageOnShutdown(page, entry);
+      return;
+    }
     page.close().catch(() => {});
+    this._scheduleReap(PAGE_CLOSE_WEDGE_MS + 250);
   }
 
   _closeTaskPopups(task) {
@@ -982,6 +1263,16 @@ export class PlaywrightPool {
       if (entry.kind !== 'popup' || entry.task !== task) continue;
       this._releasePage(page);
     }
+  }
+
+  // Mark the task closed before the page itself is parked or closed. Popup events are
+  // asynchronous and can arrive between the old _closeTaskPopups() call and the end of
+  // teardown; the marker makes that race harmless and makes this safe to call from both
+  // the normal teardown and the setup-failure path.
+  _finishTask(task) {
+    if (!task || task.finishedAt) return;
+    task.finishedAt = Date.now();
+    this._closeTaskPopups(task);
   }
 
   // Tabs that were already open when we attached belong to whoever operates this browser
@@ -1001,21 +1292,180 @@ export class PlaywrightPool {
     }
     for (const page of pages) this._foreignPages.add(page);
     if (!this.connectedBrowser || this._ourTargetIds.size === 0 || pages.length === 0) return;
-    this._reclaimReattachedPages(context, pages.slice(0, FOREIGN_PROBE_MAX_PAGES)).catch(() => {});
+    // Task targets beyond the probe cap are handled by the bulk target sweep below,
+    // but session/kept targets are deliberately excluded from that sweep because they
+    // must be re-adopted, not closed. If any is recorded, probe every page: a pinned
+    // tab that happens to sit after the first 32 would otherwise stay foreign forever
+    // and lose its TTL/cap tracking for the rest of this connection.
+    const hasPinnedOwnership = [...this._ourTargetIds.values()]
+      .some((ownership) => ownership.kind === 'session' || ownership.kind === 'kept');
+    const candidates = hasPinnedOwnership ? pages : pages.slice(0, FOREIGN_PROBE_MAX_PAGES);
+    this._reclaimReattachedPages(context, candidates).catch(() => {});
   }
 
   // Second look at the attach-time baseline, off the critical path. A page stops being
-  // foreign only on positive evidence that we opened it, and it is still the sweep, not
-  // this function, that closes it: blank url, two sightings, never the last tab.
+  // foreign only on positive evidence that we opened it. Task/popup/restore pages go
+  // back on the ownership ledger with an already-expired grace, so the sweep can retire
+  // them promptly. Interactive session pages are re-adopted under their original key so
+  // their TTL still applies; a parked page with a key is re-parked.
   async _reclaimReattachedPages(context, pages) {
     const probe = { context, targetId: null, targetAttemptedAt: 0 };
+    const adoptedTargetIds = new Set();
+    const activeTargetIds = new Set(
+      [...this._ownedPages.values()]
+        .map((entry) => entry.targetId)
+        .filter(Boolean)
+    );
     for (const page of pages) {
       probe.targetId = null;
       const targetId = await this._resolvePageTarget(page, probe);
-      if (!targetId || !this._ourTargetIds.has(targetId)) continue;
+      if (!targetId) continue;
+      const ownership = this._ourTargetIds.get(targetId);
+      if (!ownership) continue;
+      // A context can be re-adopted without losing the connection (for example when a
+      // transient context.pages() call failed). A live page on the ledger is not an
+      // orphan and must not be swept just because it was outside the probe window.
+      // Recheck after the await: another task may have opened or re-adopted this exact
+      // target while this page was being probed.
+      if (activeTargetIds.has(targetId) || this._targetIdIsActive(targetId)) {
+        this._foreignPages.delete(page);
+        adoptedTargetIds.add(targetId);
+        continue;
+      }
+      if (ownership.kind === 'session') {
+        if (!ownership.key) continue;
+        const existing = this.sessionPages.get(ownership.key);
+        if (existing && existing.page !== page) {
+          // A new interactive page for this key was opened after the reconnect. The
+          // old target is still ours, but it must not displace the newer one.
+          const entry = this._trackPage(page, context, { kind: 'task', targetId });
+          if (entry) {
+            const now = Date.now();
+            entry.releasedAt = now - PAGE_ORPHAN_GRACE_MS - 1;
+            entry.closeAttemptedAt = now - PAGE_CLOSE_WEDGE_MS - 1;
+            adoptedTargetIds.add(targetId);
+          }
+          continue;
+        }
+        this._foreignPages.delete(page);
+        const entry = this._trackPage(page, context, {
+          kind: 'session',
+          targetId,
+          ownerKey: ownership.key
+        });
+        if (!entry) continue;
+        try {
+          page.setDefaultTimeout(CONFIG.browserTimeoutMs);
+        } catch {}
+        this.sessionPages.set(ownership.key, { page, lastAccessedAt: Date.now() });
+        adoptedTargetIds.add(targetId);
+        console.log('[browser] re-adopted an interactive session tab after reconnect; its TTL still applies');
+        continue;
+      }
+      if (ownership.kind === 'kept') {
+        if (!ownership.key) continue;
+        this._foreignPages.delete(page);
+        const createdAt = ownership.recordedAt || Date.now();
+        const entry = this._trackPage(page, context, {
+          kind: 'kept',
+          targetId,
+          ownerKey: ownership.key
+        });
+        if (!entry) continue;
+        const existing = this._keptPages.get(ownership.key);
+        if (existing && existing.page !== page) this._retireKeptEntry(existing);
+        this._keptPages.set(ownership.key, { page, context, ownsContext: false, createdAt });
+        if (this._keptPages.size > MAX_KEPT_PAGES) this._evictKeptPages();
+        adoptedTargetIds.add(targetId);
+        console.log('[browser] re-adopted a parked page after reconnect; its TTL still applies');
+        continue;
+      }
       this._foreignPages.delete(page);
+      if (this._ownedPages.has(page)) {
+        adoptedTargetIds.add(targetId);
+        continue;
+      }
+      const entry = this._trackPage(page, context, {
+        kind: ownership.kind || 'task',
+        targetId
+      });
+      if (!entry) continue;
+      const now = Date.now();
+      entry.releasedAt = now - PAGE_ORPHAN_GRACE_MS - 1;
+      entry.closeAttemptedAt = now - PAGE_CLOSE_WEDGE_MS - 1;
+      entry.targetAttemptedAt = now;
+      adoptedTargetIds.add(targetId);
       console.log('[browser] a tab left behind before the reconnect is ours again; the sweep will retire it');
     }
+    if (adoptedTargetIds.size > 0) this._scheduleReap(0);
+    await this._reclaimUnprobedOwnedTargets(adoptedTargetIds);
+  }
+
+  // The attach-time page probe is capped so a profile with hundreds of human tabs
+  // cannot turn reconnect into an unbounded CDP walk. That cap must not become a
+  // permanent leak for task tabs beyond it: the ownership map already names those
+  // targets, so one Target.getTargets listing can retire the remainder directly.
+  async _reclaimUnprobedOwnedTargets(skipTargets = new Set()) {
+    const pending = [...this._ourTargetIds]
+      .filter(([targetId, ownership]) => !skipTargets.has(targetId)
+        && !this._targetIdIsActive(targetId)
+        && ownership.kind !== 'session'
+        && ownership.kind !== 'kept');
+    if (pending.length === 0) return 0;
+    const session = await this._browserCdpSession();
+    if (!session || typeof session.send !== 'function') return 0;
+    const listing = await boundedValue(session.send('Target.getTargets'), PAGE_PROTOCOL_TIMEOUT_MS);
+    const targetInfos = listing && listing.targetInfos;
+    if (!Array.isArray(targetInfos)) {
+      this._browserCdp = null;
+      return 0;
+    }
+    const pageTargets = targetInfos.filter((target) => target.type === 'page');
+    const present = new Set(pageTargets.map((target) => target.targetId));
+    // Targets that vanished while disconnected do not need an ownership record.
+    for (const [targetId] of [...this._ourTargetIds]) {
+      if (!present.has(targetId)) this._ourTargetIds.delete(targetId);
+    }
+    let remaining = pageTargets.length;
+    let retired = 0;
+    for (const [targetId] of pending) {
+      if (!present.has(targetId)) continue;
+      if (remaining <= 1) break; // never close the browser's last window
+      // A page can be opened or re-adopted after pending was built and while
+      // Target.getTargets() is in flight. Closing by the stale ownership record would
+      // kill that live page, so ask the ledger again immediately before the protocol
+      // close. The ownership kind can also have changed to session/kept in that window.
+      const current = this._ourTargetIds.get(targetId);
+      if (!current || this._targetIdIsActive(targetId)
+        || current.kind === 'session' || current.kind === 'kept') {
+        continue;
+      }
+      const result = await boundedValue(
+        session.send('Target.closeTarget', { targetId }),
+        PAGE_PROTOCOL_TIMEOUT_MS
+      );
+      if (!result || result.success === false) {
+        this._browserCdp = null;
+        break;
+      }
+      this._ourTargetIds.delete(targetId);
+      remaining -= 1;
+      retired += 1;
+    }
+    if (retired > 0) {
+      this._reapedTargets += retired;
+      this._reapedPages += retired;
+      console.log(`[browser] retired ${retired} old task tab(s) through the DevTools protocol after reconnect`);
+    }
+    return retired;
+  }
+
+  _targetIdIsActive(targetId) {
+    if (!targetId) return false;
+    for (const entry of this._ownedPages.values()) {
+      if (entry.targetId === targetId) return true;
+    }
+    return false;
   }
 
   _isPinnedPage(page) {
@@ -1066,8 +1516,11 @@ export class PlaywrightPool {
   }
 
   _forgetPage(page) {
+    const entry = this._ownedPages.get(page);
+    if (entry?.targetId) this._ourTargetIds.delete(entry.targetId);
     this._ownedPages.delete(page);
     this._strayPages.delete(page);
+    this._strayAttempts.delete(page);
   }
 
   // Registered pages whose owner is gone. A page that answers close() is finished; a
@@ -1125,15 +1578,17 @@ export class PlaywrightPool {
   // Which DevTools target is this page? Asked of the page itself through a
   // page-scoped session, so two pages opened at once cannot be mixed up -- and a page
   // whose close() has wedged still answers. Only the sweep calls this, never a task.
-  async _resolvePageTarget(page, entry) {
+  async _resolvePageTarget(page, entry, timeoutMs = PAGE_PROTOCOL_TIMEOUT_MS) {
     if (entry.targetId) return entry.targetId;
     const context = entry.context || (typeof page.context === 'function' ? page.context() : null);
     if (!context || typeof context.newCDPSession !== 'function') return null;
+    const deadline = Date.now() + timeoutMs;
+    const remaining = () => Math.max(0, deadline - Date.now());
     let session = null;
     try {
-      session = await boundedValue(context.newCDPSession(page), PAGE_PROTOCOL_TIMEOUT_MS);
+      session = await boundedValue(context.newCDPSession(page), remaining());
       if (!session || typeof session.send !== 'function') return null;
-      const info = await boundedValue(session.send('Target.getTargetInfo'), PAGE_PROTOCOL_TIMEOUT_MS);
+      const info = await boundedValue(session.send('Target.getTargetInfo'), remaining());
       const target = info && info.targetInfo;
       // Anything but a page target is refused: a session bound to the browser would
       // hand us the ability to close the browser itself.
@@ -1143,7 +1598,7 @@ export class PlaywrightPool {
     } finally {
       try {
         if (session && typeof session.detach === 'function') {
-          await boundedValue(session.detach(), PAGE_PROTOCOL_TIMEOUT_MS);
+          await boundedValue(session.detach(), Math.max(1, remaining()));
         }
       } catch {
         // a session that will not detach dies with the connection
@@ -1152,11 +1607,11 @@ export class PlaywrightPool {
     return entry.targetId;
   }
 
-  async _browserCdpSession() {
+  async _browserCdpSession(timeoutMs = PAGE_PROTOCOL_TIMEOUT_MS) {
     const browser = this.connectedBrowser || this.browser;
     if (!browser || typeof browser.newBrowserCDPSession !== 'function') return null;
     if (this._browserCdp) return this._browserCdp;
-    const session = await boundedValue(browser.newBrowserCDPSession(), PAGE_PROTOCOL_TIMEOUT_MS);
+    const session = await boundedValue(browser.newBrowserCDPSession(), timeoutMs);
     if (session) this._browserCdp = session;
     return session;
   }
@@ -1165,11 +1620,13 @@ export class PlaywrightPool {
   // (the browser does not have it any more), 'last-page' (closing it would empty the
   // browser) or 'failed'/'unsupported'. Only ids we recorded for pages we opened are
   // ever passed here, which is what keeps a human tab untouchable.
-  async _closeTargetByCdp(targetId) {
-    const session = await this._browserCdpSession();
+  async _closeTargetByCdp(targetId, timeoutMs = PAGE_PROTOCOL_TIMEOUT_MS) {
+    const deadline = Date.now() + timeoutMs;
+    const remaining = () => Math.max(0, deadline - Date.now());
+    const session = await this._browserCdpSession(remaining());
     if (!session || typeof session.send !== 'function') return 'unsupported';
     try {
-      const listing = await boundedValue(session.send('Target.getTargets'), PAGE_PROTOCOL_TIMEOUT_MS);
+      const listing = await boundedValue(session.send('Target.getTargets'), remaining());
       const targetInfos = listing && listing.targetInfos;
       if (!Array.isArray(targetInfos)) {
         // A listing we could not get is not a listing that says the tab is gone, and a
@@ -1182,7 +1639,7 @@ export class PlaywrightPool {
       // Never take a browser down to zero tabs: in a visible browser the last tab is
       // the window, and the last window is the Chrome this pool is attached to.
       if (pages.length <= 1) return 'last-page';
-      const result = await boundedValue(session.send('Target.closeTarget', { targetId }), PAGE_PROTOCOL_TIMEOUT_MS);
+      const result = await boundedValue(session.send('Target.closeTarget', { targetId }), remaining());
       if (!result || result.success === false) {
         this._browserCdp = null;
         return 'failed';
@@ -1360,7 +1817,8 @@ export class PlaywrightPool {
       return;
     }
     const victim = this.sessionContexts.get(victimKey);
-    victim.context.close().catch(() => {});
+    const timeoutMs = Math.max(PAGE_TEARDOWN_TIMEOUT_MS, PAGE_CLOSE_MIN_TEARDOWN_MS);
+    this._closeContextBounded(victim.context, timeoutMs).catch(() => {});
     this.sessionContexts.delete(victimKey);
     this._contextHeld.delete(victimKey);
   }
@@ -1399,7 +1857,10 @@ export class PlaywrightPool {
 
     this._evictSessionContext();
     const proxy = this.proxyRouter?.resolve(proxyProfile, url)?.playwrightProxy;
-    const context = await browser.newContext(this.buildContextOptions(proxy, sessionKey));
+    const context = await this._newContextBounded(
+      () => browser.newContext(this.buildContextOptions(proxy, sessionKey)),
+      'session context creation'
+    );
     await this.hydrateSessionContext(context, sessionKey);
     this.sessionContexts.set(sessionKey, { context, createdAt: Date.now(), lastUsedAt: Date.now() });
     return { context, reusable: true, ownsContext: false, mode: 'persistent-context' };
@@ -1408,7 +1869,10 @@ export class PlaywrightPool {
   async createEphemeralContext({ proxyProfile = 'auto', url = '', sessionKey = null } = {}) {
     const browser = await this.getBrowser();
     const proxy = this.proxyRouter?.resolve(proxyProfile, url)?.playwrightProxy;
-    return await browser.newContext(this.buildContextOptions(proxy, sessionKey));
+    return await this._newContextBounded(
+      () => browser.newContext(this.buildContextOptions(proxy, sessionKey)),
+      'ephemeral context creation'
+    );
   }
 
   async persistContextState(context, sessionKey) {
@@ -1468,6 +1932,7 @@ export class PlaywrightPool {
   // longer strand a slot forever (that leak made "page queue full" permanent
   // until restart). Overflow is rejected up front instead of queueing forever.
   _acquirePageSlot(signal) {
+    if (this._shuttingDown) return Promise.reject(shutdownError());
     if (signal?.aborted) return Promise.reject(abortError(signal));
     if (this._activePageCount < MAX_CONCURRENT_PAGES && this._pageWaiters.length === 0) {
       this._activePageCount++;
@@ -1535,6 +2000,7 @@ export class PlaywrightPool {
 
   _releasePageSlot() {
     if (this._activePageCount > 0) this._activePageCount--;
+    if (this._shuttingDown) return;
     while (this._activePageCount < MAX_CONCURRENT_PAGES && this._pageWaiters.length > 0) {
       const waiter = this._pageWaiters.shift();
       if (waiter.settled) continue; // already timed out / aborted; hand the slot on
@@ -1590,10 +2056,19 @@ export class PlaywrightPool {
 
   async withPage({ proxyProfile = 'auto', url = '', sessionKey = null, reuseSession = false, closeDelayMs = 0, timeoutMs = 0, signal = null } = {}, fn) {
     await this._acquirePageSlot(signal);
+    if (this._shuttingDown) {
+      this._releasePageSlot();
+      throw shutdownError();
+    }
+    if (signal?.aborted) {
+      this._releasePageSlot();
+      throw abortError(signal);
+    }
     let context;
     let ownsContext = false;
     let page = null;
     let heldSessionKey = null;
+    let teardownHandled = false;
     // This task's pages: the page it opened plus every tab a click on it spawned.
     let task = null;
     const isCdpMode = Boolean(this.connectedBrowser);
@@ -1613,12 +2088,20 @@ export class PlaywrightPool {
         ownsContext = true;
       }
 
-      page = await context.newPage();
+      if (this._shuttingDown) throw shutdownError();
+
+      page = await this._newPageBounded(context, { kind: 'task', signal });
       task = { startedAt: Date.now() };
       this._trackPage(page, context, { kind: 'task', task });
+      if (this._shuttingDown) throw shutdownError();
       this._adoptPopups(page, context, task);
       page.setDefaultTimeout(CONFIG.browserTimeoutMs);
-      await applyStealthIfNeeded(page, { isCdpMode });
+      await boundedCall(applyStealthIfNeeded(page, { isCdpMode }), PAGE_CREATE_TIMEOUT_MS, {
+        code: 'PAGE_INIT_TIMEOUT',
+        label: 'page initialization',
+        signal
+      });
+      if (this._shuttingDown) throw shutdownError();
 
       let keepPageOpen = false;
       let aborted = false;
@@ -1663,6 +2146,11 @@ export class PlaywrightPool {
         }
         throw err;
       } finally {
+        teardownHandled = true;
+        // The callback has returned or thrown: from this point every new popup is a
+        // late child with no owner. Marking first closes the race between
+        // _closeTaskPopups() and the page/context teardown below.
+        this._finishTask(task);
         clearTimeout(fnTimer);
         if (signal && onFnAbort) signal.removeEventListener('abort', onFnAbort);
         // One budget for the entire teardown instead of one per step, so the worst
@@ -1685,12 +2173,12 @@ export class PlaywrightPool {
         if (keepPageOpen) {
           // Parking keeps this page for the human; the tabs it spawned are still ours
           // to close and nothing else will close them.
-          this._closeTaskPopups(task);
           const key = sessionKey
             ? `session:${sessionKey}`
             : `_ephemeral_${Date.now()}_${++this._ephemeralKeySeq}`;
           const existing = this._keptPages.get(key);
           if (existing) this._retireKeptEntry(existing);
+          this._setPageTargetKind(page, 'kept', key);
           this._keptPages.set(key, { page, context, ownsContext, createdAt: Date.now() });
           // The TTL sweep is not a bound (an entry is only ever dropped after
           // KEPT_PAGE_TTL_MS), so enforce the resident-page cap on every park.
@@ -1702,7 +2190,7 @@ export class PlaywrightPool {
           // Skipped while other requests are queued: 1.5-12s of fake reading per
           // visit is the largest controllable share of a page slot on a busy
           // device. BROWSER_KEEP_LINGER_UNDER_LOAD=true restores the old timing.
-          if (!aborted && closeDelayMs && (KEEP_LINGER_UNDER_LOAD || this._pageWaiters.length === 0)) {
+          if (!aborted && !this._shuttingDown && closeDelayMs && (KEEP_LINGER_UNDER_LOAD || this._pageWaiters.length === 0)) {
             let minMs, maxMs;
             if (Array.isArray(closeDelayMs)) {
               minMs = Math.max(0, closeDelayMs[0]);
@@ -1729,12 +2217,11 @@ export class PlaywrightPool {
           // beforeunload dialogs (Playwright #11581), stalled route handlers
           // (#6317), and pages with websockets/long-polling/SSE that keep
           // the browser spinner active (network never reaches "idle").
-          this._closeTaskPopups(task);
           // A step we cannot wait for is worse than no step at all: a navigation started
           // with a degenerate budget is still in flight when the close runs, and that is
           // exactly the close that then hangs and gets abandoned. Skip it instead.
           const gotoMs = stepMs();
-          if (gotoMs >= MIN_AWAITABLE_STEP_MS) {
+          if (!this._shuttingDown && gotoMs >= MIN_AWAITABLE_STEP_MS) {
             await boundedTeardown(page.goto('about:blank', { waitUntil: 'domcontentloaded' }), gotoMs);
           }
           this._markReleased(page);
@@ -1746,20 +2233,36 @@ export class PlaywrightPool {
           // The close gets all the remaining budget and at least closeFloorMs even
           // once the deadline has passed: holding a slot a little longer is cheap, a
           // tab that nobody ever closes is not.
-          const closeOutcome = await boundedStep(page.close(), Math.max(teardownMs(), closeFloorMs));
-          if (closeOutcome === 'done') {
-            this._ownedPages.delete(page);
+          if (this._shuttingDown) {
+            // No later sweep will run. Retire the target as well as asking Playwright,
+            // so a close that starts hanging now cannot keep the tab until process exit.
+            this._retirePageOnShutdown(page, taskEntry);
           } else {
-            // Still live and now unowned. Forgetting it here is how the browser ends up
-            // with a wall of about:blank tabs after a busy hour; the sweep retries it.
-            this._scheduleReap(PAGE_CLOSE_WEDGE_MS + 250);
+            const closeOutcome = await boundedStep(page.close(), Math.max(teardownMs(), closeFloorMs));
+            if (closeOutcome === 'done') {
+              this._forgetPage(page);
+            } else {
+              // Still live and now unowned. Forgetting it here is how the browser ends up
+              // with a wall of about:blank tabs after a busy hour; the sweep retries it.
+              this._scheduleReap(PAGE_CLOSE_WEDGE_MS + 250);
+            }
           }
           if (ownsContext) {
-            await boundedTeardown(context.close(), teardownMs());
+            await boundedTeardown(context.close(), Math.min(teardownMs(), this._shuttingDown ? 500 : teardownMs()));
           }
         }
       }
     } finally {
+      // Setup can fail before the normal teardown block is reached (newPage or
+      // stealth). Close whatever was created here so such a failure cannot leave a
+      // tab or an ephemeral context behind while the slot is handed to someone else.
+      if (!teardownHandled) {
+        this._finishTask(task);
+        if (page) this._releasePage(page);
+        if (ownsContext && context) {
+          await boundedTeardown(context.close(), PAGE_TEARDOWN_TIMEOUT_MS);
+        }
+      }
       if (heldSessionKey) {
         const held = (this._contextHeld.get(heldSessionKey) || 1) - 1;
         if (held > 0) this._contextHeld.set(heldSessionKey, held);
@@ -1773,6 +2276,7 @@ export class PlaywrightPool {
     if (!sessionKey) {
       throw new Error('sessionKey is required');
     }
+    if (this._shuttingDown) throw shutdownError();
 
     let context;
     let mode = 'persistent-context';
@@ -1801,19 +2305,28 @@ export class PlaywrightPool {
           this.sessionPages.delete(oldestKey);
         }
       }
-      page = await context.newPage();
+      page = await this._newPageBounded(context, { kind: 'session' });
       // A pinned page is still a page we opened. It goes on the ledger, or a close that
       // never answers there leaks a tab nothing is allowed to retire afterwards.
-      this._trackPage(page, context, { kind: 'session' });
-      page.setDefaultTimeout(CONFIG.browserTimeoutMs);
-      await applyStealthIfNeeded(page, { isCdpMode });
-      applySessionResourcePolicy(page, { isCdpMode });
-      if (isCdpMode) {
-        // The interactive page exists so a human can log in / solve a captcha, and
-        // those flows bounce across hosts. Whatever the human lands on becomes part of
-        // this session's scope, otherwise the cookies that login just set are not its
-        // own to save.
-        page.on('framenavigated', (frame) => this.recordSessionHost(sessionKey, frame?.url?.()));
+      this._trackPage(page, context, { kind: 'session', ownerKey: sessionKey });
+      if (this._shuttingDown) throw shutdownError();
+      try {
+        page.setDefaultTimeout(CONFIG.browserTimeoutMs);
+        await boundedCall(applyStealthIfNeeded(page, { isCdpMode }), PAGE_CREATE_TIMEOUT_MS, {
+          code: 'PAGE_INIT_TIMEOUT',
+          label: 'session page initialization'
+        });
+        applySessionResourcePolicy(page, { isCdpMode });
+        if (isCdpMode) {
+          // The interactive page exists so a human can log in / solve a captcha, and
+          // those flows bounce across hosts. Whatever the human lands on becomes part of
+          // this session's scope, otherwise the cookies that login just set are not its
+          // own to save.
+          page.on('framenavigated', (frame) => this.recordSessionHost(sessionKey, frame?.url?.()));
+        }
+      } catch (err) {
+        this._releasePage(page);
+        throw err;
       }
       pageEntry = { page, lastAccessedAt: Date.now() };
       this.sessionPages.set(sessionKey, pageEntry);
@@ -1865,6 +2378,7 @@ export class PlaywrightPool {
   // if this close is the one that never answers, the sweep can escalate to the target
   // behind the tab instead of leaving a blank tab in the browser for good.
   _retireSessionPage(entry) {
+    this._setPageTargetKind(entry.page, 'task');
     const tracked = this._ownedPages.get(entry.page);
     if (tracked) {
       tracked.closeAttemptedAt = Date.now();
@@ -1898,6 +2412,191 @@ export class PlaywrightPool {
     return sessionIds.map(sessionId => this.sessionStatus(sessionId, opts));
   }
 
+  _pagesInContext(context) {
+    if (!context) return [];
+    try {
+      return context.pages().filter((page) => !page.isClosed());
+    } catch {
+      return [];
+    }
+  }
+
+  _forgetPagesInContext(context) {
+    for (const [page, entry] of [...this._ownedPages]) {
+      if (entry.context === context) this._forgetPage(page);
+    }
+  }
+
+  async _closePageBounded(page, timeoutMs) {
+    if (!page) return 'gone';
+    let isClosed = false;
+    try {
+      isClosed = page.isClosed();
+    } catch {
+      isClosed = true;
+    }
+    if (isClosed) {
+      this._forgetPage(page);
+      return 'done';
+    }
+    const entry = this._ownedPages.get(page);
+    if (entry) {
+      if (!entry.releasedAt) entry.releasedAt = Date.now();
+      entry.closeAttemptedAt = Date.now();
+    }
+    const outcome = await boundedStep(Promise.resolve().then(() => page.close()), timeoutMs);
+    if (outcome === 'done') {
+      this._forgetPage(page);
+    } else {
+      this._scheduleReap(PAGE_CLOSE_WEDGE_MS + 250);
+      console.log(`[browser] page.close() did not answer within ${timeoutMs}ms; leaving it to the sweep`);
+    }
+    return outcome;
+  }
+
+  async _closeContextBounded(context, timeoutMs) {
+    if (!context) return 'done';
+    // Start the close synchronously: callers evict a context and immediately drop
+    // their reference to it, so deferring the actual close by a microtask leaves a
+    // window where the context looks resident. Only waiting for the result is bounded.
+    let closing;
+    try {
+      closing = Promise.resolve(context.close());
+    } catch (err) {
+      closing = Promise.reject(err);
+    }
+    const outcome = await boundedStep(closing, timeoutMs);
+    if (outcome === 'done') {
+      this._forgetPagesInContext(context);
+    } else {
+      // The context may still finish closing after we stopped waiting. When it does,
+      // every page in it is gone too; dropping their ledger entries then keeps the
+      // ownership/target tables from retaining records for a context that no longer
+      // exists.
+      closing.then(() => this._forgetPagesInContext(context)).catch(() => {});
+      console.log(`[browser] context.close() did not answer within ${timeoutMs}ms; continuing without waiting`);
+    }
+    return outcome;
+  }
+
+  async _closePagesBounded(context, timeoutMs) {
+    return Promise.all(this._pagesInContext(context).map((page) => this._closePageBounded(page, timeoutMs)));
+  }
+
+  // A CDP-attached shared context is the operator's real browser profile. Closing
+  // every page visible in it would close the human's tabs too, so shutdown may only
+  // touch pages the ledger proves this pool opened. A wedged Playwright close cannot
+  // be retried, so in CDP mode shutdown goes through the DevTools target first: that
+  // path still works after page.close() has stopped answering.
+  async _closeOwnedPagesBounded(context, timeoutMs) {
+    const pairs = [...this._ownedPages]
+      .filter(([, entry]) => !context || entry.context === context)
+      .map(([page, entry]) => [page, entry]);
+    if (pairs.length === 0) return 0;
+    if (timeoutMs <= 0) {
+      // Start the polite close even with no wait left; close()/the browser teardown is
+      // what ultimately guarantees the page goes away.
+      for (const [page] of pairs) Promise.resolve(page.close?.()).catch(() => {});
+      return pairs.length;
+    }
+    if (!this.connectedBrowser) {
+      await Promise.all(pairs.map(([page]) => this._closePageBounded(page, timeoutMs)));
+      return pairs.length;
+    }
+
+    const deadline = Date.now() + timeoutMs;
+    await this._closeOwnedTargetsBounded(pairs, Math.max(1, Math.floor(timeoutMs / 2)));
+
+    // Anything the protocol sweep could not name gets the polite close, but only if
+    // it is not the last page in the operator's browser window. Never turn cleanup
+    // into closing the externally-managed Chrome itself.
+    const leftovers = [];
+    for (const [page, entry] of pairs) {
+      if (!this._ownedPages.has(page)) continue;
+      let closed = false;
+      try {
+        closed = page.isClosed();
+      } catch {
+        closed = true;
+      }
+      if (closed) {
+        this._forgetPage(page);
+        continue;
+      }
+      let pageCount = 0;
+      try {
+        pageCount = this._pagesInContext(entry.context).length;
+      } catch {
+        pageCount = 0;
+      }
+      if (pageCount > 1) leftovers.push(page);
+    }
+    const leftMs = Math.max(0, deadline - Date.now());
+    if (leftMs > 0 && leftovers.length > 0) {
+      await Promise.all(leftovers.map((page) => this._closePageBounded(page, leftMs)));
+    }
+    return pairs.length;
+  }
+
+  async _closeOwnedTargetsBounded(pairs, timeoutMs) {
+    if (!this.connectedBrowser || pairs.length === 0 || timeoutMs <= 0) return 0;
+    const deadline = Date.now() + timeoutMs;
+    const resolveBudget = Math.max(1, Math.min(PAGE_PROTOCOL_TIMEOUT_MS, Math.floor(timeoutMs / 2)));
+    const unresolved = pairs.filter(([page, entry]) => this._ownedPages.has(page) && !entry.targetId);
+    if (unresolved.length > 0) {
+      await Promise.all(unresolved.map(([page, entry]) =>
+        this._resolvePageTarget(page, entry, resolveBudget).catch(() => null)
+      ));
+    }
+    const tracked = pairs.filter(([page, entry]) => this._ownedPages.has(page) && entry.targetId);
+    if (tracked.length === 0) return 0;
+
+    const sessionMs = Math.max(1, Math.min(PAGE_PROTOCOL_TIMEOUT_MS, deadline - Date.now()));
+    const session = await this._browserCdpSession(sessionMs);
+    if (!session || typeof session.send !== 'function') return 0;
+    const listingMs = Math.max(1, Math.min(PAGE_PROTOCOL_TIMEOUT_MS, deadline - Date.now()));
+    const listing = await boundedValue(session.send('Target.getTargets'), listingMs);
+    const targetInfos = listing && listing.targetInfos;
+    if (!Array.isArray(targetInfos)) {
+      this._browserCdp = null;
+      return 0;
+    }
+    const pageTargets = targetInfos.filter((target) => target.type === 'page');
+    const present = new Set(pageTargets.map((target) => target.targetId));
+    const closable = [];
+    let remaining = pageTargets.length;
+    for (const [page, entry] of tracked) {
+      if (!present.has(entry.targetId)) {
+        this._forgetPage(page);
+        continue;
+      }
+      if (remaining <= 1) break; // the last page is the visible window
+      closable.push([page, entry.targetId]);
+      remaining -= 1;
+    }
+    if (closable.length === 0) return 0;
+
+    const closeMs = Math.max(1, Math.min(PAGE_PROTOCOL_TIMEOUT_MS, deadline - Date.now()));
+    const outcomes = await Promise.all(closable.map(async ([page, targetId]) => {
+      const result = await boundedValue(session.send('Target.closeTarget', { targetId }), closeMs);
+      if (!result) {
+        this._browserCdp = null;
+        return 0;
+      }
+      if (result.success === false) return 0;
+      this._forgetPage(page);
+      this._ourTargetIds.delete(targetId);
+      return 1;
+    }));
+    const closed = outcomes.reduce((sum, value) => sum + value, 0);
+    if (closed > 0) {
+      this._reapedTargets += closed;
+      this._reapedPages += closed;
+      console.log(`[browser] retired ${closed} owned tab(s) through the DevTools protocol during shutdown`);
+    }
+    return closed;
+  }
+
   async releaseSearchResources() {
     if (this._activePageCount > 0 || this._pageWaiters.length > 0) {
       return { released: false, reason: 'busy' };
@@ -1908,23 +2607,38 @@ export class PlaywrightPool {
         this._retireKeptEntry(entry);
       }
     }
+    const closeTimeoutMs = Math.max(PAGE_TEARDOWN_TIMEOUT_MS, PAGE_CLOSE_MIN_TEARDOWN_MS);
     if (!this.connectedBrowser && this.searchContext) {
-      const pages = this.searchContext.pages().filter(p => !p.isClosed());
-      for (const page of pages) {
-        await page.close().catch(() => {});
-      }
-      await this.searchContext.close().catch(() => {});
+      const context = this.searchContext;
       this.searchContext = null;
+      await this._closePagesBounded(context, closeTimeoutMs);
+      await this._closeContextBounded(context, closeTimeoutMs);
     }
     if (!this.connectedBrowser && this.browser) {
       const browser = this.browser;
       this.browser = null;
-      await browser.close().catch(() => {});
+      const outcome = await boundedStep(Promise.resolve().then(() => browser.close()), closeTimeoutMs);
+      if (outcome === 'done') {
+        this._ownedPages.clear();
+        this._strayPages.clear();
+        this._strayAttempts.clear();
+        this._foreignPages = new WeakSet();
+      } else {
+        console.log(`[browser] browser.close() did not answer within ${closeTimeoutMs}ms; released the search slot anyway`);
+      }
     }
     return { released: true };
   }
 
-  async close() {
+  async close({ timeoutMs } = {}) {
+    const requestedTimeout = Number(timeoutMs);
+    const totalMs = Number.isFinite(requestedTimeout) && requestedTimeout >= 0
+      ? Math.floor(requestedTimeout)
+      : Math.max(6000, PAGE_TEARDOWN_TIMEOUT_MS * 2);
+    const deadline = Date.now() + totalMs;
+    const remaining = () => Math.max(0, deadline - Date.now());
+    const cdpAttached = Boolean(this.connectedBrowser);
+
     this._shuttingDown = true;
     clearInterval(this._keptPagesCleanupTimer);
     clearInterval(this._sessionPagesCleanupTimer);
@@ -1936,64 +2650,97 @@ export class PlaywrightPool {
     this._reapTimer = null;
     this._reapDelayMs = 0;
     this._strayAttempts.clear();
-    this._ourTargetIds.clear();
-    if (this._browserCdp) {
-      // The pool keeps an externally-managed Chrome alive, so let go of the protocol
-      // session it borrowed instead of leaving it attached to someone else's browser.
-      const session = this._browserCdp;
-      this._browserCdp = null;
-      await boundedValue(typeof session.detach === 'function' ? session.detach() : null, PAGE_PROTOCOL_TIMEOUT_MS);
-    }
     for (const waiter of this._pageWaiters.splice(0, this._pageWaiters.length)) {
       if (waiter.settled) continue;
       waiter.settled = true;
       if (waiter.timer) clearTimeout(waiter.timer);
       if (waiter.signal && waiter.onAbort) waiter.signal.removeEventListener('abort', waiter.onAbort);
-      waiter.reject(Object.assign(new Error('browser pool shutting down'), { code: 'SHUTDOWN' }));
+      waiter.reject(shutdownError());
     }
     this._contextHeld.clear();
-    await this._resetKeptPages();
-    for (const entry of this.sessionPages.values()) {
-      await entry.page.close().catch(() => {});
-    }
+
+    // One deadline for the whole sequence. Previously each phase got a fresh
+    // PAGE_TEARDOWN_TIMEOUT_MS, so a slow context or protocol round trip could make
+    // close() outlive the lifecycle deadline and let process.exit() win before the final
+    // target sweep. Leave a reserve for that last sweep / browser.close().
+    const finalReserveMs = Math.min(2500, Math.max(250, Math.floor(totalMs * 0.2)));
+    const beforeFinal = () => Math.max(0, remaining() - finalReserveMs);
+
+    // Close our CDP-owned targets before any polite page teardown. This is the only
+    // reliable path when a renderer is wedged, and it is also the point after which
+    // the target ids may safely be forgotten.
+    if (cdpAttached) await this._closeOwnedPagesBounded(null, beforeFinal());
+    await this._resetKeptPages(beforeFinal());
+    const sessionPages = [...this.sessionPages.values()].map((entry) => entry.page);
     this.sessionPages.clear();
-    for (const { context } of this.sessionContexts.values()) {
-      await context.close().catch(() => {});
+    if (sessionPages.length > 0) {
+      const sessionPagesMs = beforeFinal();
+      await Promise.all(sessionPages.map((page) => this._closePageBounded(page, sessionPagesMs)));
     }
+    const sessionContexts = [...this.sessionContexts.values()].map((entry) => entry.context);
     this.sessionContexts.clear();
+    if (sessionContexts.length > 0) {
+      const sessionContextsMs = beforeFinal();
+      await Promise.all(sessionContexts.map((context) => this._closeContextBounded(context, sessionContextsMs)));
+    }
     if (this.searchContext) {
-      const pages = this.searchContext.pages().filter(p => !p.isClosed());
-      for (const page of pages) {
-        await page.close().catch(() => {});
-      }
-      await this.searchContext.close().catch(() => {});
+      const context = this.searchContext;
       this.searchContext = null;
+      if (!cdpAttached) {
+        const pagesMs = beforeFinal();
+        if (pagesMs > 0) await this._closePagesBounded(context, pagesMs);
+        await this._closeContextBounded(context, beforeFinal());
+      }
     }
     if (this.sharedContext) {
-      const pages = this.sharedContext.pages().filter(p => !p.isClosed());
-      for (const page of pages) {
-        await page.close().catch(() => {});
-      }
-      if (!this.connectedBrowser) {
-        await this.sharedContext.close().catch(() => {});
+      const context = this.sharedContext;
+      if (!cdpAttached) {
+        const pagesMs = beforeFinal();
+        if (pagesMs > 0) await this._closePagesBounded(context, pagesMs);
+        await this._closeContextBounded(context, beforeFinal());
       }
     }
+    // A popup or late page can appear while the steps above are draining. Give any
+    // in-flight newPage()/newContext() a bounded chance to settle first; their handlers
+    // retire the object immediately because _shuttingDown is already true.
+    const settleMs = Math.min(1500, beforeFinal());
+    if (settleMs > 0) await this._settlePendingCreations(settleMs);
+    const cleanupMs = Math.min(1500, beforeFinal());
+    if (cleanupMs > 0) await this._drainShutdownCleanup(cleanupMs);
+    // Final context-less sweep: the page may have been opened directly on a context that
+    // was never cached as sharedContext.
+    if (cdpAttached) await this._closeOwnedPagesBounded(null, remaining());
     this.sharedContext = null;
+    if (this._browserCdp) {
+      // The pool keeps an externally-managed Chrome alive, so let go of the protocol
+      // session it borrowed instead of leaving it attached to someone else's browser.
+      const session = this._browserCdp;
+      this._browserCdp = null;
+      await boundedValue(
+        typeof session.detach === 'function' ? session.detach() : null,
+        Math.max(1, Math.min(PAGE_PROTOCOL_TIMEOUT_MS, remaining()))
+      );
+    }
     if (this.connectedBrowser) {
       // connectedBrowser is externally-managed (CDP-visible Chromium), don't kill it
       this.connectedBrowser = null;
     }
     if (this.browser) {
-      await this.browser.close().catch(() => {});
+      const browser = this.browser;
       this.browser = null;
+      await boundedStep(Promise.resolve().then(() => browser.close()), remaining());
     }
     // Everything the pool tracked died with the browser; drop the records so a reopen
     // (or a long-lived process holding this pool) does not retain them.
     this._keptPages.clear();
     this._ownedPages.clear();
+    this._ourTargetIds.clear();
     this._strayPages.clear();
+    this._strayAttempts.clear();
     this._sessionDomains.clear();
     this.hydratedSharedSessions.clear();
+    this._pendingCreations.clear();
+    this._shutdownCleanup.clear();
     this._foreignPages = new WeakSet();
     this._activePageCount = 0;
     this._reapedPages = 0;

@@ -1,7 +1,10 @@
-// The DuckDuckGo endpoint ladder: the main SERP is the only endpoint robots.txt allows,
-// the static endpoints answer while somebody else holds the page slot, and a block has
-// to stay distinguishable from a parse failure and from plain congestion.
+// The DuckDuckGo endpoint ladder: /lite is the hop that still answers from this egress,
+// the static endpoints stay cheap while somebody else holds the page slot, and a block
+// has to stay distinguishable from a parse failure and from plain congestion.
 process.env.DUCKDUCKGO_MIN_INTERVAL_MS = '0';
+// Most tests assert the raw ladder order; the cooldown is exercised explicitly at the
+// end (module state survives within this file).
+process.env.DUCKDUCKGO_BLOCK_COOLDOWN_MS = '0';
 
 import { test } from 'node:test';
 import assert from 'node:assert';
@@ -52,17 +55,17 @@ function scriptedPool({ contentFor = () => DDG_CLEAN, statusFor = () => 200, onG
   };
   return { navs, isContended: () => contended, async withPage(opts, fn) { return fn(page); } };
 }
-test('duckduckgo starts at the main SERP that robots.txt allows', async () => {
-  const pool = scriptedPool({ contentFor: (url) => (onMain(url) ? DDG_MAIN : DDG_HTML) });
+test('duckduckgo starts at the lite SERP that still answers', async () => {
+  const pool = scriptedPool({ contentFor: (url) => (onLite(url) ? DDG_LITE : DDG_CLEAN) });
   const results = await searchDuckDuckGo('q', { browserPool: pool, limit: 5 });
-  assert.deepStrictEqual(pool.navs, ['https://duckduckgo.com/?q=q&ia=web'], 'one navigation when the sanctioned SERP answers');
-  assert.deepStrictEqual(results.map((r) => r.url), ['https://main.example.com/1', 'https://main.example.com/2'], 'main links are already direct');
-  assert.strictEqual(results[0].snippet, 'main snippet');
+  assert.deepStrictEqual(pool.navs, ['https://lite.duckduckgo.com/lite/?q=q'], 'one navigation when lite answers');
+  assert.deepStrictEqual(results.map((r) => r.url), ['https://lite.example.com/1', 'https://lite.example.com/2']);
+  assert.strictEqual(results[0].snippet, 'lite snippet');
 });
-test('a blocked main SERP falls through to the static endpoints', async () => {
-  const pool = scriptedPool({ contentFor: (url) => (onMain(url) ? DDG_CHALLENGE : onLite(url) ? DDG_CLEAN : DDG_HTML) });
+test('a blocked lite SERP falls through to the html endpoint', async () => {
+  const pool = scriptedPool({ contentFor: (url) => (onLite(url) ? DDG_CHALLENGE : DDG_HTML) });
   const results = await searchDuckDuckGo('q', { browserPool: pool, limit: 5 });
-  assert.deepStrictEqual(pool.navs.map(hop), ['main', 'html']);
+  assert.deepStrictEqual(pool.navs.map(hop), ['lite', 'html']);
   assert.strictEqual(results[0].url, 'https://html.example.com/1');
 });
 test('sponsored blocks are not organic results', async () => {
@@ -78,7 +81,7 @@ test('main SERP sponsored articles are not organic results', async () => {
 test('lite results keep their snippets and lose the redirect', async () => {
   const pool = scriptedPool({ contentFor: (url) => (onLite(url) ? DDG_LITE : DDG_CLEAN) });
   const results = await searchDuckDuckGo('q', { browserPool: pool, limit: 5 });
-  assert.deepStrictEqual(pool.navs.map(hop), ['main', 'html', 'lite']);
+  assert.deepStrictEqual(pool.navs.map(hop), ['lite']);
   assert.deepStrictEqual(results.map((r) => r.url), ['https://lite.example.com/1', 'https://lite.example.com/2']);
   assert.strictEqual(results[0].snippet, 'lite snippet', 'sibling rows are matched by position');
 });
@@ -92,7 +95,7 @@ test('every endpoint blocked is a block, not a parse failure', async () => {
   const pool = scriptedPool({ contentFor: () => DDG_CHALLENGE });
   const err = await failure(searchDuckDuckGo('q', { browserPool: pool, limit: 5 }));
   assert.strictEqual(err.code, 'ENGINE_BLOCKED');
-  assert.deepStrictEqual(err.details.endpoints_tried, ['main', 'html', 'lite'], 'the operator sees the whole ladder was tried');
+  assert.deepStrictEqual(err.details.endpoints_tried, ['lite', 'html', 'main'], 'the operator sees the whole ladder was tried');
 });
 test('an HTTP 202 with an innocent body is still a block', async () => {
   const pool = scriptedPool({ contentFor: () => DDG_MAIN, statusFor: () => 202 });
@@ -111,11 +114,11 @@ test('a 200 challenge is recognised by its form when the modal class changes', a
 test('a navigation failure on one endpoint tries the next', async () => {
   const pool = scriptedPool({
     contentFor: (url) => (onHtml(url) ? DDG_HTML : DDG_CLEAN),
-    onGoto: (url) => { if (onMain(url)) throw new Error('page.goto: net::ERR_TIMEDOUT'); return { status: () => 200 }; }
+    onGoto: (url) => { if (onLite(url)) throw new Error('page.goto: net::ERR_TIMEDOUT'); return { status: () => 200 }; }
   });
   const results = await searchDuckDuckGo('q', { browserPool: pool, limit: 5 });
-  assert.deepStrictEqual(results.map((r) => r.url), ['https://html.example.com/1'], 'a slow main site does not kill the engine');
-  assert.deepStrictEqual(pool.navs.map(hop), ['main', 'html']);
+  assert.deepStrictEqual(results.map((r) => r.url), ['https://html.example.com/1'], 'a slow lite hop does not kill the engine');
+  assert.deepStrictEqual(pool.navs.map(hop), ['lite', 'html']);
 });
 test('a budget too small to navigate is not reported as a parse failure', async () => {
   const pool = scriptedPool();
@@ -139,11 +142,11 @@ test('one slow hop cannot spend the whole ladder', async () => {
   const signal = new AbortController().signal;
   markSignalDeadline(signal, 20000);
   const err = await failure(searchDuckDuckGo('q', { browserPool: pool, limit: 5, signal }));
-  assert.deepStrictEqual(Object.keys(timeouts), ['main', 'html', 'lite'], 'every hop is reached, not just the first');
-  assert.ok(timeouts.main < 20000 / 2, `main spent ${timeouts.main}ms of a 20s budget`);
-  assert.ok(timeouts.main >= 4000, `main's share (${timeouts.main}ms) is too small to navigate with`);
+  assert.deepStrictEqual(Object.keys(timeouts), ['lite', 'html', 'main'], 'every hop is reached, not just the first');
+  assert.ok(timeouts.lite < 20000 / 2, `lite spent ${timeouts.lite}ms of a 20s budget`);
+  assert.ok(timeouts.lite >= 4000, `lite's share (${timeouts.lite}ms) is too small to navigate with`);
   assert.ok(timeouts.html >= 4000 && timeouts.html < 20000, `html got ${timeouts.html}ms`);
-  assert.ok(timeouts.lite > timeouts.html, `the last hop keeps what is left (${timeouts.html}ms -> ${timeouts.lite}ms)`);
+  assert.ok(timeouts.main > timeouts.html, `the last hop keeps what is left (${timeouts.html}ms -> ${timeouts.main}ms)`);
   assert.strictEqual(err.code, 'SERP_PARSE_FAILED');
 });
 test('a low-power device starts at the cheapest endpoint even with nothing queued', async () => {
@@ -165,5 +168,22 @@ test('DUCKDUCKGO_ENDPOINTS controls the ladder', async () => {
     assert.deepStrictEqual(pool.navs.map(hop), ['html'], 'unknown ids drop, the rest is honoured');
   } finally {
     delete process.env.DUCKDUCKGO_ENDPOINTS;
+  }
+});
+
+test('a challenged endpoint is demoted for the cooldown window', async () => {
+  process.env.DUCKDUCKGO_BLOCK_COOLDOWN_MS = '60000';
+  try {
+    const first = scriptedPool({ contentFor: (url) => (onLite(url) ? DDG_CHALLENGE : DDG_HTML) });
+    const firstResults = await searchDuckDuckGo('q', { browserPool: first, limit: 5 });
+    assert.deepStrictEqual(first.navs.map(hop), ['lite', 'html'], 'lite is challenged first');
+    assert.strictEqual(firstResults[0].url, 'https://html.example.com/1');
+
+    const second = scriptedPool({ contentFor: (url) => (onHtml(url) ? DDG_HTML : DDG_LITE) });
+    const secondResults = await searchDuckDuckGo('q', { browserPool: second, limit: 5 });
+    assert.deepStrictEqual(second.navs.map(hop), ['html'], 'the healthy endpoint answers before the cooling one');
+    assert.strictEqual(secondResults[0].url, 'https://html.example.com/1');
+  } finally {
+    process.env.DUCKDUCKGO_BLOCK_COOLDOWN_MS = '0';
   }
 });

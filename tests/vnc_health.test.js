@@ -77,7 +77,9 @@ function makeKernel() {
     searchAndFetch: async () => ({}),
     researchProblem: async () => ({}),
     getArtifact: () => ({ text: 'x' }),
-    browserPool: null
+    browserPool: {
+      pageQueueStatus: () => ({ active_pages: 0, max_pages: 1, queued_pages: 0 })
+    }
   };
 }
 
@@ -105,7 +107,7 @@ async function withApp(envPatch, fn) {
     else process.env[key] = String(value);
   }
   try {
-    const { app } = createApp(makeKernel(), {});
+    const { app } = createApp(makeKernel());
     const server = await listenServer(app);
     try {
       await fn(`http://127.0.0.1:${server.address().port}`);
@@ -311,5 +313,6 @@ test('GET /health reports nothing configured when there is no VNC password', asy
     const body = await res.json();
     assert.equal(body.ok, true);
     assert.equal(body.vnc.configured, false);
+    assert.deepEqual(body.page_pool, { active_pages: 0, max_pages: 1, queued_pages: 0 });
   });
 });

@@ -18,6 +18,14 @@ services:
        - VISIBLE_BROWSER_CDP_PORT=${VISIBLE_BROWSER_CDP_PORT:-9224}
        - VISIBLE_BROWSER_PROFILE_DIR=${VISIBLE_BROWSER_PROFILE_DIR:-/data/browser-profile}
        - VISIBLE_BROWSER_START_URL=${VISIBLE_BROWSER_START_URL:-about:blank}
+       # Hard cap for Chromium renderer processes. The Node page ledger can be empty
+       # while Chromium still holds dozens of renderers on a low-memory host.
+       - VISIBLE_BROWSER_RENDERER_LIMIT=${VISIBLE_BROWSER_RENDERER_LIMIT:-4}
+       # Restart the visible browser when its DevTools endpoint stops answering.
+       - VISIBLE_BROWSER_CDP_PROBE_INTERVAL=${VISIBLE_BROWSER_CDP_PROBE_INTERVAL:-5}
+       - VISIBLE_BROWSER_CDP_PROBE_TIMEOUT=${VISIBLE_BROWSER_CDP_PROBE_TIMEOUT:-2}
+       - VISIBLE_BROWSER_CDP_PROBE_FAILURES=${VISIBLE_BROWSER_CDP_PROBE_FAILURES:-3}
+       - VISIBLE_BROWSER_CDP_KILL_GRACE=${VISIBLE_BROWSER_CDP_KILL_GRACE:-5}
        - VISIBLE_BROWSER_PROXY_SERVER=${VISIBLE_BROWSER_PROXY_SERVER:-}
        # 可见 Chromium 代理绕过列表（按站点直连，例如 deepseek 不需代理）。
        # 设 *deepseek.com 让 DeepSeek 直连，其他引擎仍走 VISIBLE_BROWSER_PROXY_SERVER。
@@ -37,8 +45,20 @@ services:
        - MAX_SESSION_CONTEXTS=${MAX_SESSION_CONTEXTS:-1}
        - BROWSER_TIMEOUT_MS=${BROWSER_TIMEOUT_MS:-45000}
        - EXISTING_CHROME_CONNECT_TIMEOUT_MS=${EXISTING_CHROME_CONNECT_TIMEOUT_MS:-60000}
+       - PAGE_CREATE_TIMEOUT_MS=${PAGE_CREATE_TIMEOUT_MS:-15000}
+       - PAGE_CONTEXT_TIMEOUT_MS=${PAGE_CONTEXT_TIMEOUT_MS:-30000}
+       # Shutdown chain: Node gets the long budget to retire pooled tabs over CDP;
+       # start.sh then stops Chromium and the VNC/X11 helpers within these bounds.
+       - SHUTDOWN_STEP_TIMEOUT_MS=${SHUTDOWN_STEP_TIMEOUT_MS:-3000}
+       - BROWSER_POOL_SHUTDOWN_TIMEOUT_MS=${BROWSER_POOL_SHUTDOWN_TIMEOUT_MS:-10000}
+       - LOCAL_SEARCH_APP_STOP_GRACE_MS=${LOCAL_SEARCH_APP_STOP_GRACE_MS:-18000}
+       - LOCAL_SEARCH_CHILD_STOP_GRACE_MS=${LOCAL_SEARCH_CHILD_STOP_GRACE_MS:-3000}
        - MAX_FETCH_CONCURRENCY=${MAX_FETCH_CONCURRENCY:-3}
        - BROWSER_SIMULATE_BROWSING=${BROWSER_SIMULATE_BROWSING:-true}
+       # DuckDuckGo: lite is the static SERP that survives shared-egress challenges.
+       - DUCKDUCKGO_ENDPOINTS=${DUCKDUCKGO_ENDPOINTS:-lite,html,main}
+       - DUCKDUCKGO_BLOCK_COOLDOWN_MS=${DUCKDUCKGO_BLOCK_COOLDOWN_MS:-600000}
+       - DUCKDUCKGO_MIN_INTERVAL_MS=${DUCKDUCKGO_MIN_INTERVAL_MS:-2000}
        # 会话恢复：默认只恢复 cookies（登录态）。localStorage 恢复会按 origin 逐个开页面，
        # 会话文件可能含几十个无关站点导致 tab 狂切。需恢复时设 true，并限制 origin 数。
        - BROWSER_RESTORE_LOCALSTORAGE=${BROWSER_RESTORE_LOCALSTORAGE:-false}
@@ -105,6 +125,9 @@ services:
     shm_size: "${SHM_SIZE:-1gb}"
     mem_limit: "${MEM_LIMIT:-0}"
     restart: unless-stopped
+    # Give start.sh time to SIGTERM the Node app, let it close pooled tabs, then
+    # finish the remaining children. The script still SIGKILLs any stuck child.
+    stop_grace_period: 30s
     healthcheck:
        test: ["CMD", "sh", "-c", "curl -sf http://localhost:8765/health"]
        interval: 30s

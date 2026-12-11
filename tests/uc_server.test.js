@@ -69,7 +69,11 @@ test('health is exempt from rate limiting, rate limit and trust proxy still sepa
       const health = await fetch(`${base}/health`, { headers: { 'x-forwarded-for': '198.51.100.7' } });
       assert.equal(health.status, 200);
       assert.equal(health.headers.get('x-ratelimit-limit'), null);
-      assert.deepEqual(await health.json(), { ok: true, vnc: { configured: false, ok: true, reason: 'not_configured' } });
+      assert.deepEqual(await health.json(), {
+        ok: true,
+        vnc: { configured: false, ok: true, reason: 'not_configured' },
+        page_pool: null
+      });
     }
 
     const e1 = await fetch(`${base}/engine_status`, { headers: { ...jsonHeaders, 'x-forwarded-for': '198.51.100.7' } });

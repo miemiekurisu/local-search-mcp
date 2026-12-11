@@ -72,6 +72,46 @@ test('searchWeb fetch failures are captured when fetchPage throws', async () => 
   }
 });
 
+test('searchWeb only sends fetch_top_k results to the browser', async () => {
+  const originalSearchMany = kernel.engines.searchMany;
+  const originalFetchPage = kernel.fetchPage;
+  const results = Array.from({ length: 5 }, (_, index) => ({
+    title: `Result ${index + 1}`,
+    url: `https://result-${index + 1}.example.com/page`,
+    snippet: `snippet ${index + 1}`,
+    engine: 'wikipedia',
+    rank: index + 1
+  }));
+  let fetchCalls = 0;
+  kernel.engines.searchMany = async () => ({
+    results,
+    failures: [],
+    engines_tried: ['wikipedia'],
+    fallback: null,
+    fallback_attempted_for: [],
+    fallback_skipped: []
+  });
+  kernel.fetchPage = async ({ url }) => {
+    fetchCalls += 1;
+    return {
+      status: 'success',
+      fetch_mode: 'http',
+      text_preview: `body for ${url}`,
+      artifact_ref: 'artifact://pages/test'
+    };
+  };
+  try {
+    const out = await kernel.searchWeb({ query: 'one page only', engines: ['wikipedia'], fetch_top_k: 1 });
+    assert.equal(fetchCalls, 1, 'only the requested number of pages may be fetched');
+    assert.equal(out.fetched.length, 1);
+    assert.equal(out.fetched_count, 1);
+    assert.equal(out.results.length, 5, 'all ranked search hits remain available to the caller');
+  } finally {
+    kernel.engines.searchMany = originalSearchMany;
+    kernel.fetchPage = originalFetchPage;
+  }
+});
+
 test('searchWeb pre-fetch deadline produces FETCH_TIMEOUT rows', async () => {
   st.responses = [makeResp(wikiFeed([{ title: 'Rust lang', snippet: 'systems' }]))];
   const realNow = Date.now.bind(Date);

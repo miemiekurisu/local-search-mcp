@@ -83,22 +83,18 @@ async function rateLimitWait(signal = null) {
 //   html.duckduckgo.com/html/   200, ~30 KB,   8 results  .result__a
 //   lite.duckduckgo.com/lite/   200, ~22 KB,  10 results  a.result-link
 //
-// The main site is the default because it is the endpoint DuckDuckGo itself points
-// crawlers at: its robots.txt carries "Disallow: /lite", "Disallow: /html" and then,
-// immediately after "Disallow: /*?", an "Allow: /?*" - the root SERP is the sanctioned
-// URL, the two cheap endpoints are the ones it is trying to retire. That is also where
-// the blocks land (a shared egress got HTTP 202 on 8/8 plain-HTTP tries against /html,
-// while a real browser kept getting 200), and /html plus /lite are Bing-backed - the
-// ddgs project labels its DuckDuckGo text engine provider="bing" for exactly that
-// reason - so they mostly duplicate the bing engine instead of adding coverage.
+// Live behaviour moved the default away from the main site. Main is the endpoint
+// DuckDuckGo's robots.txt sanctions, but on a shared egress it is also the one that
+// most often answers with the anomaly/challenge page: requests that used to get a
+// rendered SERP now get blocked, while /lite keeps returning results. Reliability
+// therefore wins over the robots.txt preference; main stays in the ladder as the last
+// resort instead of being the first thing every search walks into.
 //
-// The price is ~6x the bytes plus client-side rendering, which is real CPU on a
-// one-slot ARM box, so while somebody is queued for a page the ladder runs cheapest
-// first: when the scarce resource is the page slot a short hold matters more than the
-// sanctioned URL, and main still answers when both cheap hops are blocked (measured on
-// this deployment: /html answered 202 while /lite and the main SERP answered 200).
-// DUCKDUCKGO_ENDPOINTS overrides the idle order - "html,lite" never touches the main
-// site, "main" turns the ladder off.
+// /lite is the smallest and only static hop, so it is also the cheapest one for a
+// one-slot ARM box. /html remains second: it is still usable when the JS-rendered
+// main SERP cannot render inside the caller's budget. DUCKDUCKGO_ENDPOINTS overrides
+// the idle order; only ids that exist below are honoured, so a typo cannot turn the
+// ladder off silently.
 const ENDPOINTS = {
   main: (q) => ({
     id: 'main',
@@ -110,7 +106,7 @@ const ENDPOINTS = {
   html: (q) => ({ id: 'html', url: `https://html.duckduckgo.com/html/?q=${q}`, parse: parseHtmlEndpoint }),
   lite: (q) => ({ id: 'lite', url: `https://lite.duckduckgo.com/lite/?q=${q}`, parse: parseLiteEndpoint })
 };
-const DEFAULT_ENDPOINTS = ['main', 'html', 'lite'];
+const DEFAULT_ENDPOINTS = ['lite', 'html', 'main'];
 
 // Unknown ids are dropped rather than trusted: this arrives from an env var (and the
 // env is the last place a typo should silently disable a whole endpoint).
@@ -121,8 +117,7 @@ function endpointOrder(raw = process.env.DUCKDUCKGO_ENDPOINTS) {
 
 // Under load the ladder runs cheapest-first by measured SERP size (lite ~22 KB, html
 // ~30 KB, main ~172 KB). Main is the heaviest hop and the only client-rendered one, so
-// it holds a scarce slot longest; /html is the hop that answers 202 from a shared
-// egress, so it is not first either. Array#sort is stable, so ids an operator adds keep
+// it holds a scarce slot longest. Array#sort is stable, so ids an operator adds keep
 // their relative order.
 const CHEAPNESS = { lite: 0, html: 1, main: 2 };
 function idleOrderToContended(ids) {
@@ -133,10 +128,49 @@ function idleOrderToContended(ids) {
 // independently of queue pressure: LOW_POWER_DEVICE is what selects MAX_CONCURRENT_PAGES=1
 // there, and the main SERP is client-rendered, so its navigation alone can outlast the
 // engine deadline (measured on one: 51 s for `best laptop 2026` against a 20 s budget,
-// while /html answered in 6 s and /lite in 9 s). Starting at main there does not honour
-// robots.txt any better - it returns no results at all. Read per call like DUCKDUCKGO_ENDPOINTS.
+// while /html answered in 6 s and /lite in 9 s). Read per call like DUCKDUCKGO_ENDPOINTS.
 function cheapestFirstRequested() {
   return process.env.LOW_POWER_DEVICE === 'true';
+}
+
+// A challenged endpoint is not retried first on the next query. DuckDuckGo's soft
+// block is per egress and usually outlives one search; walking into it again only
+// refreshes the anti-bot signal and burns a slot. Read per call so operators and
+// tests can change the window without reloading the module.
+function endpointBlockCooldownMs() {
+  return envInt('DUCKDUCKGO_BLOCK_COOLDOWN_MS', 10 * 60 * 1000, 0);
+}
+const blockedUntil = new Map();
+
+function endpointBlocked(id, now = Date.now()) {
+  return (blockedUntil.get(id) || 0) > now;
+}
+
+// Stable partition: healthy endpoints keep their order, cooling-down endpoints stay
+// available as the last resort. If every endpoint is cooling, the original order is
+// preserved so the caller still gets a complete ladder instead of an instant failure.
+function blockedLast(ids, now = Date.now()) {
+  if (endpointBlockCooldownMs() <= 0) return [...ids];
+  return ids
+    .map((id, index) => ({ id, index, blocked: endpointBlocked(id, now) }))
+    .sort((a, b) => (a.blocked - b.blocked) || (a.index - b.index))
+    .map((entry) => entry.id);
+}
+
+function markEndpointBlocked(id) {
+  const cooldownMs = endpointBlockCooldownMs();
+  if (cooldownMs <= 0) return;
+  const now = Date.now();
+  // An all-blocked ladder re-touches every cooling endpoint. Refreshing the
+  // expiry on each such query would keep the whole set cooling forever; only
+  // start (or renew after expiry) the window on the transition into a block.
+  if (endpointBlocked(id, now)) return;
+  console.log(`[ddg] ${id} answered a challenge; cooling down for ${cooldownMs}ms`);
+  blockedUntil.set(id, now + cooldownMs);
+}
+
+function markEndpointHealthy(id) {
+  blockedUntil.delete(id);
 }
 
 // A navigation that cannot finish inside the engine's remaining budget only occupies
@@ -278,7 +312,8 @@ export async function searchDuckDuckGo(query, opts = {}) {
       const contended = typeof opts.browserPool.isContended === 'function' && opts.browserPool.isContended();
       const order = endpointOrder();
       const cheapFirst = contended || cheapestFirstRequested();
-      const attempts = (cheapFirst ? idleOrderToContended(order) : order).map((id) => ENDPOINTS[id](encoded));
+      const attempts = blockedLast(cheapFirst ? idleOrderToContended(order) : order)
+        .map((id) => ENDPOINTS[id](encoded));
 
       const tried = [];
       const blocks = [];
@@ -340,6 +375,7 @@ export async function searchDuckDuckGo(query, opts = {}) {
 
         const block = serpBlockSignal(status, html);
         if (block) {
+          markEndpointBlocked(attempt.id);
           blocks.push(`${attempt.id} ${block}`);
           continue;
         }
@@ -349,6 +385,7 @@ export async function searchDuckDuckGo(query, opts = {}) {
           empties.push(attempt.id);
           continue;
         }
+        markEndpointHealthy(attempt.id);
 
         // Brief human-like glance before the pool closes the page.
         if (!contended) {
@@ -377,6 +414,9 @@ export async function searchDuckDuckGo(query, opts = {}) {
       // selector rot, which sends the next reader hunting for a broken parser.
       const emptiesText = empties.map((id) => `${id} returned a page with no parseable results`);
       const detail = `${tried.join(' -> ')}: ${[...blocks, ...errors, ...emptiesText].join('; ')}`;
+      const cooling = [...blockedUntil.entries()]
+        .filter(([, until]) => until > Date.now())
+        .map(([id]) => id);
       if (blocks.length) {
         throw new SearchEngineError(
           'ENGINE_BLOCKED',
@@ -384,7 +424,8 @@ export async function searchDuckDuckGo(query, opts = {}) {
           {
             engine: 'duckduckgo',
             endpoints_tried: tried,
-            retry_hint: 'DuckDuckGo soft-blocks by IP/fingerprint and it clears on its own: wait a minute, or let another engine answer by dropping duckduckgo from engines[]. A shared or datacenter proxy exit triggers it far sooner than a direct one - engine_proxies can pin duckduckgo to a different profile.'
+            cooling_endpoints: cooling,
+            retry_hint: 'DuckDuckGo soft-blocks by IP/fingerprint and it clears on its own: wait a minute, or let another engine answer by dropping duckduckgo from engines[]. A shared or datacenter proxy exit triggers it far sooner than a direct one - engine_proxies can pin duckduckgo to a different profile. Challenged endpoints are demoted for DUCKDUCKGO_BLOCK_COOLDOWN_MS so the next query starts with the hop that still answers.'
           }
         );
       }

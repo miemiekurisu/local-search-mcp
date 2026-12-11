@@ -104,6 +104,7 @@ class FakeCdpBrowser {
     this.contexts_ = [new FakeContext(this)];
     this.closedTargets = [];
     this.extraTargets = [];
+    this.onGetTargets = null;
   }
   allPages() { return this.contexts_.flatMap((c) => c.pages_); }
   on(e, cb) { this.handlers[e] = cb; }
@@ -115,6 +116,7 @@ class FakeCdpBrowser {
     return {
       async send(method, params = {}) {
         if (method === 'Target.getTargets') {
+          if (browser.onGetTargets) await browser.onGetTargets();
           const pages = browser.allPages().filter((p) => !p.closed)
             .map((p) => ({ targetId: p.targetId, type: p.targetType }));
           return { targetInfos: [...pages, ...browser.extraTargets] };
@@ -250,6 +252,32 @@ test('a teardown step that cannot be awaited is skipped instead of started', asy
   await pool.close();
 });
 
+test('a popup delivered after its task is finished is closed immediately', async () => {
+  const { pool, context, theirs } = await newPool();
+  let parent = null;
+  await pool.withPage({}, async (page) => {
+    parent = page;
+    return 'ok';
+  });
+  assert.ok(parent, 'the task page was returned to the callback');
+  assert.ok((parent.handlers.popup || []).length > 0, 'the task registered a popup listener');
+
+  // Playwright may deliver a popup after the callback (and its page teardown) has
+  // already finished. Nothing owns that child any more, so it has to be retired by
+  // the still-attached listener instead of sitting on the ledger at releasedAt=0.
+  const lateChild = await context.newPage();
+  lateChild.curr = 'about:blank';
+  for (const handler of parent.handlers.popup) handler(lateChild);
+
+  assert.strictEqual(lateChild.closeCalls, 1, 'the late popup is closed once');
+  assert.strictEqual(lateChild.closed, true);
+  for (const handler of lateChild.handlers.close || []) handler();
+  assert.strictEqual(pool._ownedPages.has(lateChild), false, 'and leaves the ledger');
+  assert.strictEqual(pool.pageQueueStatus().tracked_pages, 0);
+  assert.strictEqual(theirs.closed, false, "the human's tab is untouched");
+  await pool.close();
+});
+
 test('an abandoned blank tab that survives the polite close goes by target id', async () => {
   const { pool, context, theirs } = await newPool();
   // The sweep only walks contexts the pool has adopted, and the human tab has to be
@@ -307,6 +335,38 @@ test('shutdown hands back the borrowed browser protocol session', async () => {
   assert.strictEqual(cdpBrowser.detached, 1, 'and detaches it from the attached browser');
 });
 
+test('CDP shutdown closes owned pages without touching human tabs', async () => {
+  const { pool, context, theirs } = await newPool();
+  const ours = await context.newPage();
+  ours.curr = 'https://example.com/ours';
+  pool._trackPage(ours, context, { kind: 'task' });
+
+  await pool.close();
+
+  assert.strictEqual(ours.closed, true, 'the tab we opened is reclaimed');
+  assert.strictEqual(theirs.closed, false, "the human's tab survives shutdown");
+  assert.strictEqual(context.closed, false, 'the external browser context is never closed');
+});
+
+test('CDP shutdown escalates a wedged Playwright close to the target', async () => {
+  const { pool, context, theirs } = await newPool();
+  const ours = await context.newPage();
+  ours.curr = 'https://example.com/wedged';
+  pool._trackPage(ours, context, { kind: 'task' });
+  await tick();
+
+  hangCloses = true;
+  try {
+    await pool.close();
+  } finally {
+    hangCloses = false;
+  }
+
+  assert.strictEqual(ours.protocolClosed, true, 'the protocol close finishes what page.close() could not');
+  assert.strictEqual(theirs.closed, false, "the human's tab still survives");
+  assert.strictEqual(context.closed, false, 'the external browser context is never closed');
+});
+
 // The bug behind "a wall of about:blank after a while": the CDP connection drops (the log
 // says "existing Chrome disconnected"), the page ledger goes with it, and on re-attach
 // every tab that is still open -- including the wedged tab we left behind -- looks like it
@@ -345,6 +405,224 @@ test('a tab we opened is still ours after the browser connection drops', async (
   assert.strictEqual(page.protocolClosed, true, 'the leftover from before the reconnect is retired');
   assert.ok(cdpBrowser.closedTargets.includes(page.targetId));
   assert.strictEqual(theirs.closed, false, "the human's tab survived it");
+  await pool.close();
+});
+
+// A reconnect must not promote a live task tab to an untracked stranger just because
+// the page was on a real URL rather than about:blank. The ownership kind decides:
+// task/popup/restore is reclaimable, while an interactive login/captcha page is not.
+test('a non-blank task tab is re-adopted after reconnect and retired', async () => {
+  const { pool, theirs } = await newPool();
+  await pool.getSharedContext();
+  hangCloses = true;
+  try {
+    await pool.withPage({}, async (page) => {
+      page.curr = 'https://example.com/left-over-result';
+      return 'ok';
+    });
+  } finally {
+    hangCloses = false;
+  }
+  const page = [...pool._ownedPages.keys()][0];
+  assert.ok(page, 'the wedged task tab stayed on the ledger');
+  await tick(50);
+  assert.ok(pool._ourTargetIds.has(page.targetId));
+  if (pool._reapTimer) clearTimeout(pool._reapTimer);
+  pool._reapTimer = null;
+
+  pool.resetConnectedBrowser('test disconnect');
+  gfs.responses.push(makeResp({ json: { webSocketDebuggerUrl: 'ws://127.0.0.1:19223/devtools/browser/x' } }));
+  await pool.getBrowser();
+  const context = await pool.getSharedContext();
+  await tick(50);
+  if (pool._reapTimer) clearTimeout(pool._reapTimer);
+  pool._reapTimer = null;
+
+  if (!page.protocolClosed) {
+    assert.strictEqual(pool._ownedPages.has(page), true, 'a non-blank task tab is back on the ledger');
+    assert.strictEqual(pool._foreignPages.has(page), false, 'and is no longer treated as a human tab');
+    hangCloses = true;
+    await pool._reapOrphanPages();
+  }
+  hangCloses = false;
+  assert.strictEqual(page.protocolClosed || page.closed, true, 'the old task tab is retired');
+  assert.strictEqual(theirs.closed, false, "the human's tab survives");
+  assert.ok(context.pages().includes(theirs));
+  await pool.close();
+});
+
+test('an interactive session tab is re-adopted after a reconnect and stays pinned', async () => {
+  const { pool, theirs } = await newPool();
+  await pool.getSharedContext();
+  await pool.openSessionPage({ sessionKey: 'google' });
+  const page = pool.sessionPages.get('google').page;
+  page.curr = 'https://accounts.google.com/';
+  await tick(50);
+  assert.strictEqual(pool._ourTargetIds.get(page.targetId)?.kind, 'session');
+
+  pool.resetConnectedBrowser('test disconnect');
+  gfs.responses.push(makeResp({ json: { webSocketDebuggerUrl: 'ws://127.0.0.1:19223/devtools/browser/x' } }));
+  await pool.getBrowser();
+  await pool.getSharedContext();
+  await tick(100);
+
+  assert.strictEqual(pool.sessionPages.get('google')?.page, page, 'the session key is restored');
+  assert.strictEqual(pool._ownedPages.has(page), true, 'the page is back on the ownership ledger');
+  assert.strictEqual(pool._foreignPages.has(page), false, 'it is not left as somebody-else\'s forever');
+  if (pool._reapTimer) clearTimeout(pool._reapTimer);
+  pool._reapTimer = null;
+  await pool._reapOrphanPages();
+  assert.strictEqual(page.closed, false, 'the login page is left for the human');
+  assert.strictEqual(theirs.closed, false, "the human's other tab is untouched");
+
+  // The restored page still has a TTL. Once it expires, a wedged close goes through
+  // the same target-id escalation as every other page instead of leaking a tab.
+  pool.sessionPages.get('google').lastAccessedAt = 0;
+  hangCloses = true;
+  pool._cleanupSessionPages();
+  hangCloses = false;
+  if (pool._reapTimer) clearTimeout(pool._reapTimer);
+  pool._reapTimer = null;
+  await tick(600);
+  await pool._reapOrphanPages();
+  assert.strictEqual(page.protocolClosed, true, 'the restored session tab is reaped when its TTL expires');
+  assert.strictEqual(theirs.closed, false, "the human's tab survives the TTL sweep");
+  await pool.close();
+});
+
+test('a pinned session beyond the page-probe cap is still re-adopted', async () => {
+  const { pool, context, theirs } = await newPool();
+  await pool.getSharedContext();
+  // Put more human tabs ahead of the pinned page than FOREIGN_PROBE_MAX_PAGES. A
+  // task target beyond that cap is safe for the bulk target sweep, but a session page
+  // is excluded from that sweep: if the probe stops early, it loses its TTL tracking
+  // and remains foreign for the rest of the connection.
+  for (let i = 0; i < 40; i += 1) {
+    const human = await context.newPage();
+    human.curr = `https://human.example.com/${i}`;
+  }
+  await pool.openSessionPage({ sessionKey: 'late-pin' });
+  const page = pool.sessionPages.get('late-pin').page;
+  await tick(50);
+  assert.strictEqual(pool._ourTargetIds.get(page.targetId)?.kind, 'session');
+
+  pool.resetConnectedBrowser('test disconnect');
+  gfs.responses.push(makeResp({ json: { webSocketDebuggerUrl: 'ws://127.0.0.1:19223/devtools/browser/x' } }));
+  await pool.getBrowser();
+  await pool.getSharedContext();
+  await tick(100);
+
+  assert.strictEqual(pool.sessionPages.get('late-pin')?.page, page,
+    'the pinned tab beyond the first 32 pages is re-adopted');
+  assert.strictEqual(pool._foreignPages.has(page), false);
+  assert.strictEqual(page.closed, false, 'and remains available for the human');
+  assert.strictEqual(theirs.closed, false, "the human's original tab is untouched");
+  await pool.close();
+});
+
+test('owned targets beyond the page-probe cap are retired in one target sweep', async () => {
+  const { pool, context, theirs } = await newPool();
+  await pool.getSharedContext();
+  const owned = [];
+  for (let i = 0; i < 35; i += 1) {
+    const page = await context.newPage();
+    page.curr = `https://example.com/leak-${i}`;
+    pool._trackPage(page, context, { kind: 'task', targetId: page.targetId });
+    owned.push(page);
+  }
+  assert.strictEqual(pool._ourTargetIds.size, 35);
+  // A reconnect invalidates every Page object; only the target ids survive. Clear the
+  // ledger here so this test models the post-reset state the bulk sweep is meant for.
+  pool._ownedPages.clear();
+
+  const retired = await pool._reclaimUnprobedOwnedTargets();
+  assert.strictEqual(retired, 35, 'all owned task targets were retired');
+  assert.strictEqual(owned.every((page) => page.protocolClosed), true);
+  assert.strictEqual(theirs.closed, false, 'the last surviving page is the human tab, not a window kill');
+  assert.strictEqual(pool._ourTargetIds.size, 0);
+  await pool.close();
+});
+
+test('the reconnect bulk sweep never closes a target still on the ledger', async () => {
+  const { pool, context, theirs } = await newPool();
+  await pool.getSharedContext();
+  const active = await context.newPage();
+  active.curr = 'https://example.com/active';
+  pool._trackPage(active, context, { kind: 'task', targetId: active.targetId });
+  const stale = await context.newPage();
+  stale.curr = 'https://example.com/stale';
+  pool._trackPage(stale, context, { kind: 'task', targetId: stale.targetId });
+  // The stale page's Page object belonged to the old connection; the active one did not.
+  pool._ownedPages.delete(stale);
+
+  const retired = await pool._reclaimUnprobedOwnedTargets();
+  assert.strictEqual(retired, 1);
+  assert.strictEqual(stale.protocolClosed, true, 'the unowned target is retired');
+  assert.strictEqual(active.closed, false, 'a live task target is not mistaken for an orphan');
+  assert.strictEqual(theirs.closed, false, "the human's tab is untouched");
+  assert.ok(pool._ourTargetIds.has(active.targetId), 'the active target keeps its ownership record');
+  await pool.close();
+});
+
+test('the reconnect bulk sweep rechecks ownership after Target.getTargets returns', async () => {
+  const { pool, context, theirs } = await newPool();
+  await pool.getSharedContext();
+  const raced = await context.newPage();
+  raced.curr = 'https://example.com/opened-during-sweep';
+  pool._trackPage(raced, context, { kind: 'task', targetId: raced.targetId });
+  // Model the old connection: the target id is remembered, but its Page object is
+  // not on the ledger when pending is built.
+  pool._ownedPages.delete(raced);
+  assert.ok(pool._ourTargetIds.has(raced.targetId));
+
+  cdpBrowser.onGetTargets = () => {
+    cdpBrowser.onGetTargets = null;
+    pool._trackPage(raced, context, { kind: 'task', targetId: raced.targetId });
+  };
+  const retired = await pool._reclaimUnprobedOwnedTargets();
+
+  assert.strictEqual(retired, 0, 'the newly active target is not retired');
+  assert.strictEqual(raced.protocolClosed, false);
+  assert.strictEqual(raced.closed, false);
+  assert.ok(pool._ownedPages.has(raced), 'the live page stays on the ledger');
+  assert.ok(pool._ourTargetIds.has(raced.targetId));
+  assert.strictEqual(theirs.closed, false, "the human's tab is untouched");
+  await pool.close();
+});
+
+test('a parked tab whose close wedges during reconnect is reclaimed later', async () => {
+  const { pool, theirs } = await newPool();
+  await pool.getSharedContext();
+  await pool.withPage({ sessionKey: 'captcha' }, async () => ({ keepPageOpen: true }));
+  const page = pool._keptPages.get('session:captcha').page;
+  await tick(50);
+  const ownership = pool._ourTargetIds.get(page.targetId);
+  assert.strictEqual(ownership?.kind, 'kept');
+  assert.strictEqual(ownership?.key, 'session:captcha');
+  if (pool._reapTimer) clearTimeout(pool._reapTimer);
+  pool._reapTimer = null;
+
+  hangCloses = true;
+  try {
+    pool.resetConnectedBrowser('test disconnect');
+  } finally {
+    hangCloses = false;
+  }
+  assert.strictEqual(pool._ourTargetIds.get(page.targetId)?.kind, 'task',
+    'the retired parked tab becomes reclaimable even though its close hung');
+  if (pool._reapTimer) clearTimeout(pool._reapTimer);
+  pool._reapTimer = null;
+
+  gfs.responses.push(makeResp({ json: { webSocketDebuggerUrl: 'ws://127.0.0.1:19223/devtools/browser/x' } }));
+  await pool.getBrowser();
+  await pool.getSharedContext();
+  await tick(100);
+  if (pool._reapTimer) clearTimeout(pool._reapTimer);
+  pool._reapTimer = null;
+  await pool._reapOrphanPages();
+  assert.strictEqual(page.protocolClosed || page.closed, true,
+    'the parked tab is retired through the protocol after reconnect');
+  assert.strictEqual(theirs.closed, false, "the human's tab survives");
   await pool.close();
 });
 

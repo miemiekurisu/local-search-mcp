@@ -42,7 +42,11 @@ export class SearchKernel {
       created_at: new Date().toISOString()
     };
     if (fetchTopK > 0 && search.results.length > 0) {
-      const pool = search.results;
+      // Only fetch the rows the caller actually asked for. Using the full result
+      // list here made fetch_top_k a post-hoc truncation: a request for one page
+      // could still drive every search hit through Chromium, which is exactly how
+      // a small browser pool gets buried under work nobody will read.
+      const pool = search.results.slice(0, fetchTopK);
       const deadline = Date.now() + 60000;
       const allFetched = await mapLimit(pool, CONFIG.maxFetchConcurrency, async (result) => {
         const remaining = deadline - Date.now();

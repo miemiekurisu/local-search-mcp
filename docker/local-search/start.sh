@@ -23,6 +23,48 @@ VISIBLE_BROWSER_PROXY_SERVER="${VISIBLE_BROWSER_PROXY_SERVER:-}"
 VISIBLE_BROWSER_PROXY_BYPASS="${VISIBLE_BROWSER_PROXY_BYPASS:-<-loopback>}"
 VISIBLE_BROWSER_RESTART_DELAY="${VISIBLE_BROWSER_RESTART_DELAY:-2}"
 SUPERVISOR_CHECK_INTERVAL="${LOCAL_SEARCH_SUPERVISOR_CHECK_INTERVAL:-2}"
+# Chromium normally sizes its renderer pool from CPU count and site isolation.
+# On a 2 GB host that can leave dozens of renderers alive after the Node-side page
+# ledger is already empty. This is a dedicated browser, so cap the process pool
+# independently of the page-slot limit.
+VISIBLE_BROWSER_RENDERER_LIMIT="${VISIBLE_BROWSER_RENDERER_LIMIT:-4}"
+if ! [[ "${VISIBLE_BROWSER_RENDERER_LIMIT}" =~ ^[1-9][0-9]*$ ]]; then
+  VISIBLE_BROWSER_RENDERER_LIMIT=4
+fi
+# CDP is the only control plane used by the Node app. A live Chromium process with
+# a wedged DevTools endpoint is therefore a dead browser even though waitpid still
+# sees it running. Probe /json/version and recycle Chromium after consecutive
+# failures; the first successful probe is the readiness gate, so boot-time
+# connection refusals are not counted.
+VISIBLE_BROWSER_CDP_PROBE_INTERVAL="${VISIBLE_BROWSER_CDP_PROBE_INTERVAL:-5}"
+if ! [[ "${VISIBLE_BROWSER_CDP_PROBE_INTERVAL}" =~ ^[1-9][0-9]*$ ]]; then
+  VISIBLE_BROWSER_CDP_PROBE_INTERVAL=5
+fi
+VISIBLE_BROWSER_CDP_PROBE_TIMEOUT="${VISIBLE_BROWSER_CDP_PROBE_TIMEOUT:-2}"
+if ! [[ "${VISIBLE_BROWSER_CDP_PROBE_TIMEOUT}" =~ ^[1-9][0-9]*$ ]]; then
+  VISIBLE_BROWSER_CDP_PROBE_TIMEOUT=2
+fi
+VISIBLE_BROWSER_CDP_PROBE_FAILURES="${VISIBLE_BROWSER_CDP_PROBE_FAILURES:-3}"
+if ! [[ "${VISIBLE_BROWSER_CDP_PROBE_FAILURES}" =~ ^[1-9][0-9]*$ ]]; then
+  VISIBLE_BROWSER_CDP_PROBE_FAILURES=3
+fi
+VISIBLE_BROWSER_CDP_KILL_GRACE="${VISIBLE_BROWSER_CDP_KILL_GRACE:-5}"
+if ! [[ "${VISIBLE_BROWSER_CDP_KILL_GRACE}" =~ ^[1-9][0-9]*$ ]]; then
+  VISIBLE_BROWSER_CDP_KILL_GRACE=5
+fi
+# A child that ignores SIGTERM must not keep PID 1 waiting forever. This is the
+# per-child grace period before SIGKILL, in milliseconds.
+CHILD_STOP_GRACE_MS="${LOCAL_SEARCH_CHILD_STOP_GRACE_MS:-3000}"
+if ! [[ "${CHILD_STOP_GRACE_MS}" =~ ^[0-9]+$ ]]; then
+  CHILD_STOP_GRACE_MS=3000
+fi
+# The Node app is the one child that has real cleanup to do (close pooled tabs and
+# release Chromium). Give it a longer bounded grace than the VNC helpers; otherwise
+# a 3 s SIGKILL can interrupt the pool close and leave its tabs behind.
+APP_STOP_GRACE_MS="${LOCAL_SEARCH_APP_STOP_GRACE_MS:-18000}"
+if ! [[ "${APP_STOP_GRACE_MS}" =~ ^[0-9]+$ ]]; then
+  APP_STOP_GRACE_MS=18000
+fi
 
 export DISPLAY="${DISPLAY_NUMBER}"
 
@@ -46,9 +88,89 @@ kill_if_running() {
 
 wait_if_child() {
   local pid="${1:-}"
+  local grace_ms="${2:-${CHILD_STOP_GRACE_MS}}"
+  local remaining=0
   if [[ -n "${pid}" ]]; then
-    wait "${pid}" 2>/dev/null || true
+    remaining=$(( (grace_ms + 99) / 100 ))
+    while (( remaining > 0 )) && process_is_alive "${pid}"; do
+      sleep 0.1
+      remaining=$(( remaining - 1 ))
+    done
+    if process_is_alive "${pid}"; then
+      echo "[start] child pid=${pid} ignored SIGTERM for ${grace_ms}ms; sending SIGKILL" >&2
+      kill -KILL "${pid}" 2>/dev/null || true
+      remaining=10
+      while (( remaining > 0 )) && process_is_alive "${pid}"; do
+        sleep 0.1
+        remaining=$(( remaining - 1 ))
+      done
+    fi
+    # SIGKILL is not guaranteed to reap a task stuck in uninterruptible I/O.
+    # Waiting on it after the kill would put PID 1 back into the same indefinite
+    # stop that the grace period was added to avoid. Leave that last-resort task
+    # to the container runtime, which tears down the whole cgroup on exit.
+    if process_is_alive "${pid}"; then
+      echo "[start] child pid=${pid} is still present after SIGKILL; not waiting forever" >&2
+    else
+      wait "${pid}" 2>/dev/null || true
+    fi
   fi
+}
+
+# Wait for several already-signalled helpers against one shared grace period. Stop
+# order is still sequenced for Node -> Chromium, but the VNC/X11 helpers are
+# independent: waiting on them one by one can turn four 3 s timeouts into 12 s and
+# exceed Docker's stop grace even though each child is bounded.
+wait_for_children() {
+  local grace_ms="${1:-${CHILD_STOP_GRACE_MS}}"
+  shift || true
+  local remaining=$(( (grace_ms + 99) / 100 ))
+  local pid=""
+  local alive=0
+  while (( remaining > 0 )); do
+    alive=0
+    for pid in "$@"; do
+      if process_is_alive "${pid}"; then
+        alive=1
+        break
+      fi
+    done
+    if (( alive == 0 )); then
+      break
+    fi
+    sleep 0.1
+    remaining=$(( remaining - 1 ))
+  done
+  for pid in "$@"; do
+    [[ -n "${pid}" ]] || continue
+    if process_is_alive "${pid}"; then
+      echo "[start] child pid=${pid} ignored SIGTERM for ${grace_ms}ms; sending SIGKILL" >&2
+      kill -KILL "${pid}" 2>/dev/null || true
+    fi
+  done
+  remaining=10
+  while (( remaining > 0 )); do
+    alive=0
+    for pid in "$@"; do
+      if process_is_alive "${pid}"; then
+        alive=1
+        break
+      fi
+    done
+    if (( alive == 0 )); then
+      break
+    fi
+    sleep 0.1
+    remaining=$(( remaining - 1 ))
+  done
+  for pid in "$@"; do
+    [[ -n "${pid}" ]] || continue
+    if process_is_alive "${pid}"; then
+      echo "[start] child pid=${pid} is still present after SIGKILL; not waiting forever" >&2
+    else
+      wait "${pid}" 2>/dev/null || true
+    fi
+  done
 }
 
 process_is_alive() {
@@ -59,6 +181,89 @@ process_is_alive() {
   fi
   stat="$(ps -p "${pid}" -o stat= 2>/dev/null || true)"
   [[ -n "${stat}" && "${stat}" != Z* ]]
+}
+
+CDP_PROBE_TOOL=""
+if command -v curl >/dev/null 2>&1; then
+  CDP_PROBE_TOOL="curl"
+elif command -v wget >/dev/null 2>&1; then
+  CDP_PROBE_TOOL="wget"
+else
+  echo "[start] neither curl nor wget is available; CDP watchdog disabled" >&2
+fi
+
+cdp_is_responsive() {
+  local url="http://127.0.0.1:${VISIBLE_BROWSER_CDP_PORT}/json/version"
+  case "${CDP_PROBE_TOOL}" in
+    curl)
+      curl --noproxy '*' -fsS -o /dev/null \
+        --connect-timeout "${VISIBLE_BROWSER_CDP_PROBE_TIMEOUT}" \
+        --max-time "${VISIBLE_BROWSER_CDP_PROBE_TIMEOUT}" "${url}" 2>/dev/null
+      ;;
+    wget)
+      NO_PROXY='*' no_proxy='*' wget -q -O /dev/null \
+        -T "${VISIBLE_BROWSER_CDP_PROBE_TIMEOUT}" -t 1 "${url}" 2>/dev/null
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+}
+
+# Chromium is launched through setsid when available, so the whole browser session
+# can be signalled instead of only the parent process. Otherwise a SIGKILLed main
+# process can leave renderer children behind in the same container.
+signal_visible_chromium() {
+  local pid="${1:-}"
+  local signal="${2:-TERM}"
+  if [[ -z "${pid}" ]]; then
+    return
+  fi
+  if [[ -n "${SETSID_BIN:-}" ]] && kill -s "${signal}" -- "-${pid}" 2>/dev/null; then
+    return
+  fi
+  kill -s "${signal}" "${pid}" 2>/dev/null || true
+}
+
+watchdog_visible_chromium() {
+  local chromium_pid="${1:-}"
+  local supervisor_pid="${2:-}"
+  local failures=0
+  local saw_ready=0
+  local remaining=0
+
+  while process_is_alive "${chromium_pid}"; do
+    if cdp_is_responsive; then
+      if (( saw_ready == 0 )); then
+        echo "[start] CDP endpoint is ready on port ${VISIBLE_BROWSER_CDP_PORT}" >&2
+      fi
+      saw_ready=1
+      failures=0
+    elif (( saw_ready == 1 )); then
+      failures=$(( failures + 1 ))
+      echo "[start] CDP probe failed (${failures}/${VISIBLE_BROWSER_CDP_PROBE_FAILURES})" >&2
+      if (( failures >= VISIBLE_BROWSER_CDP_PROBE_FAILURES )); then
+        echo "[start] CDP stayed unresponsive; killing visible Chromium pid=${chromium_pid}" >&2
+        signal_visible_chromium "${chromium_pid}" KILL
+        remaining="${VISIBLE_BROWSER_CDP_KILL_GRACE}"
+        while (( remaining > 0 )) && process_is_alive "${chromium_pid}"; do
+          sleep 1
+          remaining=$(( remaining - 1 ))
+        done
+        if process_is_alive "${chromium_pid}"; then
+          # A task in uninterruptible I/O can survive SIGKILL. Do not leave PID 1
+          # waiting on it: make the supervisor exit, then let Docker replace the
+          # whole container and its cgroup.
+          echo "[start] Chromium survived SIGKILL; stopping supervisor pid=${supervisor_pid} for a clean container restart" >&2
+          if [[ -n "${supervisor_pid}" ]]; then
+            kill -TERM "${supervisor_pid}" 2>/dev/null || true
+          fi
+        fi
+        return 0
+      fi
+    fi
+    sleep "${VISIBLE_BROWSER_CDP_PROBE_INTERVAL}" || true
+  done
 }
 
 # Xvfb has created its listening socket once the display answers, and this image
@@ -209,6 +414,7 @@ print_browser_candidates() {
 }
 
 CHROMIUM_BIN="$(resolve_chromium_bin || true)"
+SETSID_BIN="$(command -v setsid 2>/dev/null || true)"
 
 if [[ -z "${CHROMIUM_BIN}" || ! -x "${CHROMIUM_BIN}" ]]; then
   echo "visible chromium binary not found" >&2
@@ -222,6 +428,7 @@ CHROMIUM_ARGS=(
   "--no-first-run"
   "--no-default-browser-check"
   "--disable-dev-shm-usage"
+  "--renderer-process-limit=${VISIBLE_BROWSER_RENDERER_LIMIT}"
   "--disable-blink-features=AutomationControlled"
   "--disable-infobars"
   "--password-store=basic"
@@ -258,17 +465,32 @@ cleanup_browser_profile_locks() {
 
 launch_visible_chromium() {
   cleanup_browser_profile_locks
-  "${CHROMIUM_BIN}" "${CHROMIUM_ARGS[@]}" >/tmp/chromium.log 2>&1 &
+  if [[ -n "${SETSID_BIN}" ]]; then
+    "${SETSID_BIN}" "${CHROMIUM_BIN}" "${CHROMIUM_ARGS[@]}" >/tmp/chromium.log 2>&1 &
+  else
+    "${CHROMIUM_BIN}" "${CHROMIUM_ARGS[@]}" >/tmp/chromium.log 2>&1 &
+  fi
   CHROMIUM_PID=$!
   echo "Started visible Chromium pid=${CHROMIUM_PID}"
 }
 
 supervise_visible_chromium() {
   local CHROMIUM_PID=""
+  local CHROMIUM_WATCHDOG_PID=""
   local status=0
+  local supervisor_pid="${BASHPID}"
+
+  stop_chromium_watchdog() {
+    if [[ -n "${CHROMIUM_WATCHDOG_PID}" ]]; then
+      kill "${CHROMIUM_WATCHDOG_PID}" 2>/dev/null || true
+      wait "${CHROMIUM_WATCHDOG_PID}" 2>/dev/null || true
+      CHROMIUM_WATCHDOG_PID=""
+    fi
+  }
 
   stop_visible_chromium() {
-    kill_if_running "${CHROMIUM_PID}"
+    stop_chromium_watchdog
+    signal_visible_chromium "${CHROMIUM_PID}" TERM
     wait_if_child "${CHROMIUM_PID}"
     exit 0
   }
@@ -276,11 +498,16 @@ supervise_visible_chromium() {
 
   while true; do
     launch_visible_chromium
+    if [[ -n "${CDP_PROBE_TOOL}" ]]; then
+      watchdog_visible_chromium "${CHROMIUM_PID}" "${supervisor_pid}" &
+      CHROMIUM_WATCHDOG_PID=$!
+    fi
     if wait "${CHROMIUM_PID}"; then
       status=0
     else
       status=$?
     fi
+    stop_chromium_watchdog
     CHROMIUM_PID=""
     echo "Visible Chromium exited with status ${status}; restarting in ${VISIBLE_BROWSER_RESTART_DELAY}s" >&2
     sleep "${VISIBLE_BROWSER_RESTART_DELAY}" || true
@@ -292,18 +519,24 @@ shutdown() {
     return
   fi
   SHUTTING_DOWN=1
+  # The Node app owns the tab ledger and closes our CDP targets. Stop it first and
+  # wait for it before touching Chromium: signalling both at once let the browser
+  # disappear while the pool was still resolving page -> target ids, which is how
+  # tabs survived a restart and kept the container from stopping cleanly.
   kill_if_running "${APP_PID}"
+  wait_if_child "${APP_PID}" "${APP_STOP_GRACE_MS}"
+  # Only now stop the supervisor. Its TERM trap closes the visible Chromium and
+  # exits; this ordering also keeps the CDP endpoint alive during Node cleanup.
   kill_if_running "${CHROMIUM_SUPERVISOR_PID}"
+  wait_if_child "${CHROMIUM_SUPERVISOR_PID}"
+  # VNC/X11 are independent of tab cleanup and go last. Each wait is bounded and
+  # escalates to SIGKILL, so one wedged helper cannot hold PID 1 forever.
   kill_if_running "${WEBSOCKIFY_PID}"
   kill_if_running "${X11VNC_PID}"
   kill_if_running "${OPENBOX_PID}"
   kill_if_running "${XVFB_PID}"
-  wait_if_child "${APP_PID}"
-  wait_if_child "${CHROMIUM_SUPERVISOR_PID}"
-  wait_if_child "${WEBSOCKIFY_PID}"
-  wait_if_child "${X11VNC_PID}"
-  wait_if_child "${OPENBOX_PID}"
-  wait_if_child "${XVFB_PID}"
+  wait_for_children "${CHILD_STOP_GRACE_MS}" \
+    "${WEBSOCKIFY_PID}" "${X11VNC_PID}" "${OPENBOX_PID}" "${XVFB_PID}"
 }
 
 trap 'shutdown; exit 143' TERM INT
@@ -311,7 +544,11 @@ trap 'shutdown; exit 143' TERM INT
 supervise_visible_chromium &
 CHROMIUM_SUPERVISOR_PID=$!
 
-npm start &
+# Run node directly, not through npm. npm is only a wrapper: APP_PID used to be the
+# wrapper's pid, so shutdown signalled npm and the actual `node src/http_server.js`
+# could survive it as an orphan. That orphan kept the browser pool and its tabs alive
+# while Docker waited for the container to stop.
+node src/http_server.js &
 APP_PID=$!
 
 while true; do

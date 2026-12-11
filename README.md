@@ -130,11 +130,13 @@ curl http://localhost:8765/health
 Expected:
 
 ```json
-{"ok":true,"vnc":{"configured":false,"ok":true,"reason":"not_configured"}}
+{"ok":true,"vnc":{"configured":false,"ok":true,"reason":"not_configured"},"page_pool":{"active_pages":0,"max_pages":2,"queued_pages":0}}
 ```
 
 With noVNC disabled there is nothing to probe, so `vnc` says so. With `NOVNC_PASSWORD` set
-the same field reports whether `x11vnc` and websockify are really listening.
+the same field reports whether `x11vnc` and websockify are really listening. `page_pool`
+carries the same saturation snapshot as `engine_status`, so a monitor can see queued or
+active browser work without authenticating to the search API.
 
 ---
 
@@ -217,18 +219,21 @@ used only when a page-based engine fails.
 
 | Order | Endpoint | Measured here (Chromium) | Why it sits here |
 | ----- | -------- | ------------------------ | ---------------- |
-| 1 | `duckduckgo.com/?q=` | 200, ~170–580 KB rendered, direct links; plain HTTP gets a ~25 KB shell with no results | The only SERP its `robots.txt` sanctions: `Disallow: /lite` and `Disallow: /html` sit above `Disallow: /*?`, then `Allow: /?*`. Renders results client-side. |
-| 2 | `html.duckduckgo.com/html/` | 200, ~32 KB / 10 results; plain HTTP was a 202 challenge 3/3 times | Static and cheap, but `Disallow`ed and Bing-backed - the `ddgs` project labels that engine `provider="bing"` - so it mostly duplicates `bing`, and it is the hop that blocks first. |
-| 3 | `lite.duckduckgo.com/lite/` | 200, ~23 KB / 10 results; plain HTTP was a 202 challenge 2/3 times | Same caveats, smallest page of the three. |
+| 1 | `lite.duckduckgo.com/lite/` | 200, ~23 KB / 10 results | The smallest, fully static SERP. On a shared/datacenter egress it is currently the endpoint that keeps answering while the main site returns the anomaly challenge, so reliability wins over the `robots.txt` preference. |
+| 2 | `html.duckduckgo.com/html/` | 200, ~32 KB / 10 results; plain HTTP was a 202 challenge 3/3 times | Static and cheap, but `Disallow`ed and Bing-backed - the `ddgs` project labels that engine `provider="bing"` - so it mostly duplicates `bing`. Useful as the middle fallback. |
+| 3 | `duckduckgo.com/?q=` | 200, ~170–580 KB rendered, direct links; plain HTTP gets a ~25 KB shell with no results | The SERP its `robots.txt` sanctions (`Disallow: /lite`, `Disallow: /html`, then `Allow: /?*`), but it is client-rendered, the heaviest hop, and the one most often challenged from a shared IP. Kept as the last resort. |
 
 A soft block answers **HTTP 200 or 202** with an `anomaly-modal` challenge page, so status
 *and* body are classified together. Otherwise the challenge parses to zero results and the
 client is told `SERP_PARSE_FAILED`, which reads like broken selectors rather than a rate
 limit that clears on its own.
 
-While another client is queued for a slot the order becomes cheapest-first
-(`lite,html,main`): on a one-slot board the scarce resource is the slot, so a 3.5 s static
-page beats a 9 s render-and-hold. `DUCKDUCKGO_ENDPOINTS` overrides the idle order.
+The default order is `lite,html,main`: a 3.5 s static page beats a 9 s render-and-hold on a
+one-slot board, and it avoids walking every query into the endpoint that is currently being
+challenged. `DUCKDUCKGO_ENDPOINTS` overrides the order. When an endpoint returns a challenge
+page, it is demoted behind healthy endpoints for `DUCKDUCKGO_BLOCK_COOLDOWN_MS` (default
+10 minutes); it remains available as the last resort, and a successful parse clears its
+cooldown immediately.
 
 All three hosts belong to DuckDuckGo - there is no third-party mirror in this design, and
 `DUCKDUCKGO_ENDPOINTS` accepts only the ids `main`/`html`/`lite` and drops anything else.
@@ -250,9 +255,9 @@ Two rules keep a single hop from deciding the whole search:
   whole budget on the first hop `/html` (6 s) and `/lite` (9 s) were never navigated and the
   caller got a bare `Engine timed out after 20000ms`. A *challenged* hop still costs almost
   nothing - a challenge page answers in well under a second and the ladder moves on.
-* **`LOW_POWER_DEVICE=true` runs cheapest-first even with an empty queue** (`lite,html,main`).
-  The idle order above is a robots.txt choice, and it only pays off where the sanctioned SERP
-  can actually render in time; on a one-slot board it returns nothing but timeouts.
+* **The cheapest reliable hop runs first** (`lite,html,main`). The sanctioned main SERP is
+  client-rendered and can need more than the whole search budget on a small board; it remains
+  a fallback, not the first request every search pays for.
 
 When the engine-level deadline wins anyway, `failures[].details.retry_hint` points at the
 `[ddg]` phase trace in the server log - that trace is the only thing which separates a slow
@@ -381,7 +386,9 @@ What changed under load:
   `storageState()` / `goto('about:blank')` / `page.close()` may hold a slot. A wedged
   page — exactly what a cancelled or timed-out request tends to leave behind — used
   to own the only slot of a 1-slot machine until restart; now the close finishes in
-  the background while the next client starts.
+  the background while the next client starts. Page and context creation are bounded too
+  (`PAGE_CREATE_TIMEOUT_MS` / `PAGE_CONTEXT_TIMEOUT_MS`): a late `newPage()` or
+  `newContext()` is adopted and closed instead of becoming an invisible resident tab.
  - A close that this budget abandons is not retried later: Playwright remembers the
    first call, so every following `page.close()` returns at once without touching the
    tab, and the page — already navigated to `about:blank` — stays in the visible
@@ -395,9 +402,12 @@ What changed under load:
    finish inside the remaining budget (`MIN_AWAITABLE_STEP_MS`) instead of starting a
    navigation it would then abandon mid-flight. What the sweep knows survives a dropped
    CDP connection as well, because `Page` objects do not: target ids are remembered
-   instead (`PAGE_OWNERSHIP_MAX`), so a re-attach re-claims the tabs we left behind
-   rather than promoting them to permanent strangers nobody is allowed to close, which
-   is how a browser ends up with blank tabs that only ever grow. Tabs that were already
+   instead (`PAGE_OWNERSHIP_MAX`), so a re-attach puts task/popup/restore tabs back on
+   the ledger with an expired grace and the sweep retires them promptly. A parked
+   captcha page is retired during the reconnect; if that close wedges, its target is
+   demoted to a task so a later sweep can finish it. Interactive session pages are
+   re-adopted under their session key, so they stay open for the human but remain
+   subject to `SESSION_PAGE_TTL_MS` and normal wedged-close reclamation. Tabs that were already
    open when we attached still belong to somebody else unless
    `BROWSER_REAP_FOREIGN_BLANK_PAGES=true`, which is what a browser only this service
    ever drives should set.
@@ -406,10 +416,26 @@ What changed under load:
   owns a browser context, so several clients scraping bot-walled sites accumulated
   several resident Chromium instances inside the `KEPT_PAGE_TTL_MS` (5 min) window;
   over the cap, throwaway parks go first, then oldest first.
+- `fetch_top_k` now limits the fetch round itself, not only the returned array. A
+  request for one page used to send every search hit through Chromium and discard all
+  but one afterwards, multiplying browser work on exactly the constrained hosts where
+  it hurts most.
 - Each shutdown step (chrome-devtools MCP / browser pool / HTTP server) is bounded by
-  `SHUTDOWN_STEP_TIMEOUT_MS`. A wedged `page.close()` or an SSE client that never
-  disconnects used to stop `pool.close()`/`server.close()` from ever returning, which
-  left the process, and all of Chromium, resident.
+  `SHUTDOWN_STEP_TIMEOUT_MS`; the browser pool has its own
+  `BROWSER_POOL_SHUTDOWN_TIMEOUT_MS` (default 10 s). In CDP mode `pool.close()` closes
+  only the tab targets in its ledger through the DevTools protocol before it releases
+  the borrowed session, so a wedged `page.close()` cannot strand a tab when the process
+  exits. Inside the container, `start.sh` stops Node first and gives it
+  `LOCAL_SEARCH_APP_STOP_GRACE_MS` (default 18 s) to retire those tabs; only then does
+  it stop the Chromium supervisor, and finally the VNC/X11 helpers get
+  `LOCAL_SEARCH_CHILD_STOP_GRACE_MS`. Anything still alive is SIGKILLed;
+  `docker-compose.yml` sets `stop_grace_period: 30s` for the whole sequence.
+- Chromium has a hard renderer cap (`VISIBLE_BROWSER_RENDERER_LIMIT`, default 4), so an
+  empty Node page ledger can no longer hide an ever-growing renderer pool. `start.sh`
+  also probes `/json/version`; after `VISIBLE_BROWSER_CDP_PROBE_FAILURES` consecutive
+  failures it kills the browser session, and if SIGKILL cannot remove a task stuck in
+  uninterruptible I/O it exits the supervisor so Docker replaces the whole container.
+  A child that survives SIGKILL is no longer waited on forever during shutdown.
 - The anti-bot "linger" before closing a page is skipped while others are queued
   (`BROWSER_KEEP_LINGER_UNDER_LOAD=true` restores it), as are optional human-like waits.
   It is also bounded by the page teardown budget, and each of its actions by what is left
@@ -447,6 +473,8 @@ MAX_FETCH_CONCURRENCY=1
 PAGE_QUEUE_TIMEOUT_MS=30000
 MAX_PAGE_QUEUE_WAITERS=4
 MAX_KEPT_PAGES=2
+VISIBLE_BROWSER_RENDERER_LIMIT=4
+VISIBLE_BROWSER_CDP_PROBE_FAILURES=3
 ```
 
 For latency-critical calls use `engines: ["wikipedia"]` (plus Brave/Tavily if a key is
@@ -501,7 +529,7 @@ Built-in protections:
 - **Path traversal guard** — artifact reads are confined to `/data/artifacts/`.
 - **Rate limiting** — default 100 requests per minute per IP (configurable), on every route except `/health`.
 - **Bearer token auth** — enable with `MCP_BEARER_TOKEN`; all endpoints except `/health` require `Authorization: Bearer <token>`.
-- **Minimal health endpoint** — `/health` reports liveness only: `{"ok":true,"vnc":{...}}`, where `vnc` carries the two VNC ports and whether they answer. It sits outside Bearer auth and rate limiting on purpose, so a monitor cannot be fooled by a `401`/`429`; that also means anyone who can reach the endpoint can see whether VNC is up.
+- **Minimal health endpoint** — `/health` reports process liveness, the two VNC ports, and a small `page_pool` saturation snapshot (`{"ok":true,"vnc":{...},"page_pool":{...}}`). It sits outside Bearer auth and rate limiting on purpose, so a monitor cannot be fooled by a `401`/`429`; that also means anyone who can reach the endpoint can see whether VNC is up and whether browser work is queued.
 
 If you must expose the service publicly, at minimum: set a strong `MCP_BEARER_TOKEN`, set `NOVNC_PASSWORD` and keep `NOVNC_LISTEN_HOST=127.0.0.1`, use HTTPS via a reverse proxy, and firewall the access IPs. This project is open-source software; the author accepts no liability for any consequences of its use.
 

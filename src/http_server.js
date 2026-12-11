@@ -97,10 +97,19 @@ export function createApp(kernelOverride, browserPoolOverride) {
       // A probe that could not run is not evidence that VNC is down.
       vnc = { configured: true, ok: true, reason: 'probe_failed' };
     }
+    let pagePool = null;
+    try {
+      pagePool = typeof actualBrowserPool?.pageQueueStatus === 'function'
+        ? actualBrowserPool.pageQueueStatus()
+        : null;
+    } catch {
+      // Health must stay bounded and answer even while the pool is being closed.
+      pagePool = { error: 'pool_status_failed' };
+    }
     const ok = Boolean(vnc.ok);
     res.setHeader('x-local-search-ok', ok ? 'true' : 'false');
     res.setHeader('cache-control', 'no-store');
-    res.status(ok ? 200 : 503).json({ ok, vnc });
+    res.status(ok ? 200 : 503).json({ ok, vnc, page_pool: pagePool });
   });
 
   app.use(express.json({ limit: '2mb' }));

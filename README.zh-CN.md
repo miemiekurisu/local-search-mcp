@@ -130,11 +130,12 @@ curl http://localhost:8765/health
 预期返回：
 
 ```json
-{"ok":true,"vnc":{"configured":false,"ok":true,"reason":"not_configured"}}
+{"ok":true,"vnc":{"configured":false,"ok":true,"reason":"not_configured"},"page_pool":{"active_pages":0,"max_pages":2,"queued_pages":0}}
 ```
 
 没启用 noVNC 时无从探测，`vnc` 会直接说明；设置了 `NOVNC_PASSWORD` 之后，同一个字段
-报告的就是 `x11vnc` 与 websockify 是否真的在监听。
+报告的就是 `x11vnc` 与 websockify 是否真的在监听。`page_pool` 与 `engine_status` 里的
+饱和度快照一致，监控不必通过认证就能看到浏览器任务是否在排队或占用槽位。
 
 ---
 
@@ -215,16 +216,18 @@ Google Custom Search），仅在基于页面的引擎失败时使用。
 
 | 顺序 | 端点 | 本机实测（Chromium） | 为什么排在这里 |
 | ---- | ---- | -------------------- | ---------------- |
-| 1 | `duckduckgo.com/?q=` | 200，渲染后约 170–580 KB，直链；纯 HTTP 只有约 25 KB 的空壳 | 它 `robots.txt` 里唯一放行的 SERP：`Disallow: /lite`、`Disallow: /html` 位于 `Disallow: /*?` 之上，其后才是 `Allow: /?*`。结果由前端渲染。 |
-| 2 | `html.duckduckgo.com/html/` | 200，约 32 KB、10 条；纯 HTTP 3/3 次是 202 挑战页 | 静态且便宜，但被 `Disallow`，而且结果来自 Bing——`ddgs` 项目把该引擎标为 `provider="bing"`——所以基本和 `bing` 重复，也正是最先被拦的一跳。 |
-| 3 | `lite.duckduckgo.com/lite/` | 200，约 23 KB、10 条；纯 HTTP 2/3 次是 202 挑战页 | 与上一跳同样受限，三者中页面最小。 |
+| 1 | `lite.duckduckgo.com/lite/` | 200，约 23 KB、10 条 | 三者中最小且完全静态。共享/机房出口上主站经常返回反机器人挑战页，而 lite 仍能正常出结果，因此这里可靠性优先于 `robots.txt` 的偏好。 |
+| 2 | `html.duckduckgo.com/html/` | 200，约 32 KB、10 条；纯 HTTP 3/3 次是 202 挑战页 | 静态且便宜，但被 `Disallow`，结果来自 Bing——`ddgs` 项目把该引擎标为 `provider="bing"`——所以基本和 `bing` 重复；保留为中间回退。 |
+| 3 | `duckduckgo.com/?q=` | 200，渲染后约 170–580 KB，直链；纯 HTTP 只有约 25 KB 的空壳 | 它是 `robots.txt` 放行的 SERP（`Disallow: /lite`、`Disallow: /html` 之后 `Allow: /?*`），但结果由前端渲染、页面最重，也最常在共享 IP 上被挑战，因此降为最后一跳。 |
 
 软封的形态是用 **HTTP 200 或 202** 返回一个 `anomaly-modal` 挑战页，因此状态码和响应体必须一起
 判定；否则挑战页会被解析成 0 条结果，客户端收到 `SERP_PARSE_FAILED`，看起来像选择器失效，而不是
 一个会自行恢复的限流。
 
-当有别的客户端正在排队等槽位时，顺序改为最省优先（`lite,html,main`）：单槽位机器上稀缺的资源是
-槽位本身，3.5 秒的静态页优于 9 秒的渲染并占用。`DUCKDUCKGO_ENDPOINTS` 可覆盖空闲时的顺序。
+默认顺序就是 `lite,html,main`：单槽位机器上 3.5 秒的静态页优于 9 秒的渲染并占用，也避免每次查询
+先撞上当前正在被挑战的主站。`DUCKDUCKGO_ENDPOINTS` 可覆盖该顺序。某端点返回挑战页后，会在
+`DUCKDUCKGO_BLOCK_COOLDOWN_MS`（默认 10 分钟）内被排到健康端点之后，但仍保留为最后一跳；一旦
+成功解析结果，该端点立即解除冷却。
 
 三个端点都是 DuckDuckGo 自己的域名：这个设计里没有第三方镜像站，`DUCKDUCKGO_ENDPOINTS`
 也只接受 `main`/`html`/`lite` 这三个 id，写错的名字会被直接丢弃。上表是 Chromium 的实测数字，
@@ -242,8 +245,8 @@ Google Custom Search），仅在基于页面的引擎失败时使用。
   拿走剩余全部）。单核机器上实测：主站 SERP 需要 51 秒，而预算只有 20 秒，把整段预算给第一跳
   意味着 `html`（6 秒）和 `lite`（9 秒）永远不会被访问，客户端只剩一句
   `Engine timed out after 20000ms`。被挑战的那一跳几乎不花时间——挑战页不到一秒就返回，阶梯继续往下。
-* **`LOW_POWER_DEVICE=true` 时空闲也按最省优先**（`lite,html,main`）。上面的默认顺序是出于
-  `robots.txt` 的考虑，只有被放行的 SERP 真能渲染得动时才划算；单槽位机器上它只会换来超时。
+* **默认从最便宜且当前可靠的跳点开始**（`lite,html,main`）。被放行的主站 SERP 需要前端渲染，
+  在小机器上可能花光整个预算；它保留为回退，而不是每次查询首先付出的成本。
 
 即便如此仍被引擎级超时截断时，`failures[].details.retry_hint` 会指向服务端日志里的 `[ddg]`
 相位轨迹——只有它能区分「SERP 本身就慢」和「结果早已解析完、页面却被槽位扣着不放」。
@@ -363,6 +366,8 @@ curl -i http://localhost:8765/health
   `storageState()` / `goto('about:blank')` / `page.close()` 最多占用槽位多久。
   页面卡死（被取消或超时的请求最容易留下卡死页面）时，旧行为是一个死页面把
   单槽位机器的唯一槽位占到重启为止；现在超时即交还槽位，关闭动作在后台完成。
+  页面和 context 的创建同样有界（`PAGE_CREATE_TIMEOUT_MS` / `PAGE_CONTEXT_TIMEOUT_MS`）：
+  晚到的 `newPage()` / `newContext()` 会被纳入台账并在后台关闭，不会变成看不见的常驻标签页。
  - 但「被预算放弃的 close」不会补做第二次：Playwright 记住了第一次调用，之后每次
    `page.close()` 都立刻返回而不去碰标签页，于是那个已经导航到 `about:blank` 的页面
    就永远留在可见浏览器里 —— 这正是查询结束后越攒越多的空白页。因此池子给每个自己
@@ -374,8 +379,9 @@ curl -i http://localhost:8765/health
    最后一页。收尾阶段还会直接跳过「剩余预算根本不够跑完」的步骤
    （`MIN_AWAITABLE_STEP_MS`），而不是先启动一趟注定半途而废的导航。
    清扫的台账还能跨 CDP 断线重连存活：重连之后 Page 对象全部作废，能被记住的只有
-   target id（上限 `PAGE_OWNERSHIP_MAX`），所以上一次连接里我们留下的页会被重新认领回
-   自己名下，而不是被永久升级成「不能关的陌生人」—— 空白页只增不减正是这么来的。
+   target id（上限 `PAGE_OWNERSHIP_MAX`）。上一次连接里留下的 task/popup/restore 页会被
+   重新放回台账，并把宽限期标成已过期，下一次清扫立即通过 DevTools 协议回收；停在验证码页
+   （`keepPageOpen`）和交互式会话页则保留受保护标记，不会被重连清扫误关。
    至于连接建立那一刻就已经开着的标签页（可见浏览器启动页、持久化 profile 恢复的窗口）
    仍然算别人的，除非 `BROWSER_REAP_FOREIGN_BLANK_PAGES=true`：只有本服务在驱动的浏览器
    应当打开它。
@@ -383,9 +389,23 @@ curl -i http://localhost:8765/health
   这类页面不计入页面槽位，launch 模式下还各自独占一个 context，多个客户端同时抓风控
   站点会在 `KEPT_PAGE_TTL_MS`（默认 5 分钟）内攒出数个常驻 Chromium；超限时按
   「临时页优先、最早优先」淘汰。
+- `fetch_top_k` 现在在抓取开始前就限制候选集合，而不是抓完全部结果后再截断返回值。
+  过去只要求 1 页也会让每个搜索命中都经过 Chromium，白白放大浏览器负载；在本来
+  就紧张的低配机器上，这正是把页面池压垮的隐蔽放大点。
 - 关停阶段每一步（chrome-devtools MCP / 浏览器池 / HTTP 服务）受
-  `SHUTDOWN_STEP_TIMEOUT_MS` 约束：卡死的 `page.close()` 或一直不断开的 SSE 客户端
-  曾让 `pool.close()`/`server.close()` 永不返回，进程退不出去就等于整份 Chromium 常驻。
+  `SHUTDOWN_STEP_TIMEOUT_MS` 约束，浏览器池另用
+  `BROWSER_POOL_SHUTDOWN_TIMEOUT_MS`（默认 10 秒）。CDP 模式下 `pool.close()` 会先按
+  台账通过 DevTools target 关闭本服务打开的标签页，再释放借用的协议会话；即使
+  `page.close()` 卡死，进程退出时也不会把标签留在外部 Chrome 里。
+  容器内 `start.sh` 先停 Node，并给它 `LOCAL_SEARCH_APP_STOP_GRACE_MS`（默认 18 秒）
+  完成标签回收；然后才停 Chromium supervisor，最后停 VNC/X11 辅助进程，它们使用
+  `LOCAL_SEARCH_CHILD_STOP_GRACE_MS`。到期仍未退出就 SIGKILL；
+  `docker-compose.yml` 用 `stop_grace_period: 30s` 限定整个停止流程。
+- Chromium 另有 renderer 硬上限（`VISIBLE_BROWSER_RENDERER_LIMIT`，默认 4），
+  即使 Node 侧页面台账已经清空，也不会再放任 renderer 进程持续累积。`start.sh`
+  还会探测 `/json/version`：连续 `VISIBLE_BROWSER_CDP_PROBE_FAILURES` 次失败后回收
+  浏览器会话；若进程处于不可中断 I/O、连 SIGKILL 都杀不掉，则让 supervisor 退出，
+  由 Docker 重建整个容器。关停时也不再无限等待这种杀不掉的子进程。
 - 有人排队时跳过关页前的「拟人停留」（`BROWSER_KEEP_LINGER_UNDER_LOAD=true` 可恢复），
   同时跳过可选的拟人等待动作。停留本身也受关页收尾预算约束，其中每个动作都被剩余预算
   限时：`hover()` 过去会继承页面默认超时（45 秒）去等可操作性，于是搜索结果被吸顶条
@@ -419,6 +439,8 @@ MAX_FETCH_CONCURRENCY=1
 PAGE_QUEUE_TIMEOUT_MS=30000
 MAX_PAGE_QUEUE_WAITERS=4
 MAX_KEPT_PAGES=2
+VISIBLE_BROWSER_RENDERER_LIMIT=4
+VISIBLE_BROWSER_CDP_PROBE_FAILURES=3
 ```
 
 对延迟敏感的调用建议固定 `engines: ["wikipedia"]`（配置了 Key 时再加 Brave/Tavily）：
@@ -470,7 +492,7 @@ Docker
 - **路径遍历防护** — artifact 读取限制在 `/data/artifacts/` 内。
 - **速率限制** — 默认每 IP 每分钟 100 次请求（可配置），`/health` 除外。
 - **Bearer Token 认证** — 通过 `MCP_BEARER_TOKEN` 启用；除 `/health` 外所有端点需携带 `Authorization: Bearer <token>`。
-- **最小化健康检查** — `/health` 只报告存活：`{"ok":true,"vnc":{...}}`，其中 `vnc` 是两个 VNC 端口以及它们是否在监听。它有意放在 Bearer 认证与速率限制之外，监控方才不会被 `401`/`429` 误导；相应地，任何能访问该端点的人都能看到 VNC 是否在线。
+- **最小化健康检查** — `/health` 报告进程存活、两个 VNC 端口，以及一份很小的 `page_pool` 饱和度快照（`{"ok":true,"vnc":{...},"page_pool":{...}}`）。它有意放在 Bearer 认证与速率限制之外，监控方才不会被 `401`/`429` 误导；相应地，任何能访问该端点的人都能看到 VNC 是否在线、浏览器任务是否在排队。
 
 如果必须公网暴露，至少应：设置强 `MCP_BEARER_TOKEN`，设置 `NOVNC_PASSWORD` 并保持 `NOVNC_LISTEN_HOST=127.0.0.1`，通过反向代理启用 HTTPS，并用防火墙限制访问 IP。本项目为开源软件，作者不对使用造成的任何后果承担责任。
 
