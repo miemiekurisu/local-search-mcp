@@ -6,19 +6,29 @@ const st = mcpClientState();
 const { ChromeDevtoolsMcpClient } = await import('../src/browser/chromeDevtoolsMcpClient.js');
 
 test('cdp client: malformed proxy env stripped from transport env', async () => {
+  const saved = {};
+  for (const key of ['http_proxy', 'https_proxy', 'HTTP_PROXY', 'HTTPS_PROXY']) {
+    saved[key] = process.env[key];
+    delete process.env[key];
+  }
   process.env.http_proxy = '127.0.0.1:8888';
   process.env.https_proxy = 'http://ok:1234';
   const c = new ChromeDevtoolsMcpClient();
   st.callTool = async () => ({ content: [{ type: 'text', text: 'hi' }] });
   await c.connect();
   const transport = st.transports.at(-1);
-  assert.equal(transport.opts.env.http_proxy, undefined, 'proxy without scheme removed');
-  assert.equal(transport.opts.env.https_proxy, 'http://ok:1234', 'well-formed proxy kept');
+  const env = Object.fromEntries(
+    Object.entries(transport.opts.env).map(([key, value]) => [key.toLowerCase(), value])
+  );
+  assert.equal(env.http_proxy, undefined, 'proxy without scheme removed');
+  assert.equal(env.https_proxy, 'http://ok:1234', 'well-formed proxy kept');
   transport.onerror();
   assert.equal(c.client, null, 'onerror clears client');
   assert.equal(c.transport, null, 'onerror clears transport');
-  delete process.env.http_proxy;
-  delete process.env.https_proxy;
+  for (const key of ['http_proxy', 'https_proxy', 'HTTP_PROXY', 'HTTPS_PROXY']) {
+    if (saved[key] === undefined) delete process.env[key];
+    else process.env[key] = saved[key];
+  }
   await c.close();
 });
 

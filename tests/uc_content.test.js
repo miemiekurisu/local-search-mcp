@@ -6,6 +6,7 @@ import { undiciState, makeResp } from './helpers/mocks.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { Semaphore } from '../src/common/semaphore.js';
 
 const und = undiciState();
 const contentMod = await import('../src/papers/content/paperContentKernel.js');
@@ -193,15 +194,121 @@ test('extractors author fallbacks (tei plain text author, xml string-name)', asy
   assert.ok(htmlOut.title === 'Html Authors' || htmlOut.fullText.length > 100, JSON.stringify({ t: htmlOut.title, n: htmlOut.fullText.length }));
 });
 
-test('pdf extractor via mocked pdf-parse module', async () => {
+test('pdf extractor uses PDFParse and destroys the parser on success and failure', async () => {
   const { pdfParseState } = await import('./helpers/mocks.mjs');
-  pdfParseState().parse = async () => ({ text: 'parsed pdf inner content '.repeat(60), numpages: 4, info: { Title: 'Mock$Pdf' }, version: '1.7' });
+  const ps = pdfParseState();
+  let destroyed = 0;
+  ps.ctor = (self) => self;
+  ps.getText = async () => ({ text: 'parsed pdf inner content '.repeat(60), total: 4 });
+  ps.getInfo = async () => ({ total: 4, info: { Title: 'Mock$Pdf' } });
+  ps.destroy = async () => { destroyed++; };
   const { extractPdfText } = await import('../src/papers/content/extractors/pdfTextExtractor.js');
   const out = await extractPdfText(Buffer.from('%PDF-1.4 fake'));
   assert.equal(out.pages, 4);
   assert.equal(out.metadata.title, 'Mock$Pdf');
-  assert.equal(out.version, '1.7');
+  assert.equal(out.version, null);
   assert.ok(out.text.includes('parsed pdf inner content'));
+  assert.equal(destroyed, 1, 'parser must be destroyed after a successful extraction');
+  ps.getText = async () => { throw new Error('parse boom'); };
+  await assert.rejects(() => extractPdfText(Buffer.from('%PDF-1.4 bad')), /parse boom/);
+  assert.equal(destroyed, 2, 'parser must be destroyed when extraction throws');
   assert.ok(extractorsMod.canExtract('raw/pdf'));
   assert.equal(extractorsMod.canExtract('unknown/thing'), false);
+});
+
+test('contentKernel holds one shared fetch slot through download, extraction, and chunking', async () => {
+  const sem = new Semaphore({ name: 'fetch', maxConcurrent: 1, maxQueued: 2, timeoutMs: 1000 });
+  const kernel = new PaperContentKernel({ fetchSemaphore: sem });
+  kernel.locator = {
+    locate: async () => [{ url: 'https://example.org/paper.html', format: 'raw/html', source: 'test' }]
+  };
+
+  let fetchActive = null;
+  let extractActive = null;
+  let skippedInnerAcquire = null;
+  kernel.fetcher.fetch = async (url, options) => {
+    fetchActive = sem.status().active;
+    skippedInnerAcquire = options.skipSemaphore;
+    return {
+      buffer: Buffer.from('paper body'),
+      hash: 'hash',
+      variant: 'raw/text',
+      mimeType: 'text/plain',
+      size: 10,
+      url
+    };
+  };
+  kernel._extract = async () => {
+    extractActive = sem.status().active;
+    return {
+      text: 'paper body',
+      fullText: 'paper body',
+      sections: [{ heading: 'Full Text', text: 'paper body' }],
+      wordCount: 2,
+      format: 'unknown',
+      sourceUrl: 'https://example.org/paper.html'
+    };
+  };
+
+  const out = await kernel.fetchContent({ identifier: '10.1000/slot' });
+  assert.equal(out.cached, false);
+  assert.equal(fetchActive, 1);
+  assert.equal(extractActive, 1);
+  assert.equal(skippedInnerAcquire, true);
+  assert.equal(sem.status().active, 0);
+});
+
+test('contentKernel fails fast on shared queue saturation without trying later candidates', async () => {
+  const sem = new Semaphore({
+    name: 'fetch',
+    maxConcurrent: 1,
+    maxQueued: 0,
+    timeoutMs: 1000,
+    busyCode: 'FETCH_QUEUE_FULL'
+  });
+  const release = await sem.acquire();
+  try {
+    const kernel = new PaperContentKernel({ fetchSemaphore: sem });
+    kernel.locator = {
+      locate: async () => [
+        { url: 'https://example.org/a.pdf', format: 'raw/pdf', source: 'a' },
+        { url: 'https://example.org/b.pdf', format: 'raw/pdf', source: 'b' }
+      ]
+    };
+    let fetchCalls = 0;
+    kernel.fetcher.fetch = async () => {
+      fetchCalls++;
+      throw new Error('must not fetch');
+    };
+
+    await assert.rejects(
+      kernel.fetchContent({ identifier: '10.1000/saturated' }),
+      err => err.code === 'FETCH_QUEUE_FULL'
+    );
+    assert.equal(fetchCalls, 0);
+    assert.equal(sem.status().queued, 0);
+  } finally {
+    release();
+  }
+});
+
+test('contentKernel stops candidate fallback when memory pressure is critical', async () => {
+  const kernel = new PaperContentKernel({});
+  kernel.locator = {
+    locate: async () => [
+      { url: 'https://example.org/a.pdf', format: 'raw/pdf', source: 'a' },
+      { url: 'https://example.org/b.pdf', format: 'raw/pdf', source: 'b' }
+    ]
+  };
+  let fetchCalls = 0;
+  kernel.fetcher.fetch = async () => {
+    fetchCalls++;
+    throw Object.assign(new Error('memory critical'), { code: 'MEMORY_PRESSURE' });
+  };
+
+  await assert.rejects(
+    kernel.fetchContent({ identifier: '10.1000/pressure' }),
+    err => err.code === 'MEMORY_PRESSURE'
+  );
+  assert.equal(fetchCalls, 1);
 });

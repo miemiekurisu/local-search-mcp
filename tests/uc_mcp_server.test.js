@@ -24,8 +24,8 @@ function makeKernel(over = {}) {
   return { kernel: stub, pool, calls };
 }
 
-async function connect(kernel, pool) {
-  const server = createMcpServer(kernel, pool);
+async function connect(kernel, pool, deps) {
+  const server = createMcpServer(kernel, pool, deps);
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
   const client = new Client({ name: 'test-client', version: '0' });
   await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
@@ -50,6 +50,120 @@ test('tools list has the 8 documented tools', async () => {
   }
 });
 
+test('paper tools appear when paper deps are supplied and cache tools work without paperKernel', async () => {
+  const { kernel, pool } = makeKernel();
+  const paperKernel = {
+    searchPapers: async (a) => ({ query: a.query, papers: [] }),
+    lookupPaper: async (a) => ({ identifier: a.identifier }),
+    expandPaperCitations: async (a) => ({ identifier: a.identifier, edges: [] }),
+    findOpenAccess: async (a) => ({ identifier: a.identifier, is_open_access: false }),
+    researchPapers: async (a) => ({ research_id: 'pr_x', question: a.research_question })
+  };
+  const paperContentKernel = {
+    locateContent: async (a) => ({ identifier: a.identifier, candidates: [] }),
+    fetchContent: async (a) => ({ identifier: a.identifier, sections: [] }),
+    getSections: async (a) => ({ paper_key: a.paper_key, sections: [] })
+  };
+  const paperCacheStore = { stats: () => ({ enabled: true, total_items: 2 }) };
+  const paperCacheCleanup = { cleanup: async (dryRun) => ({ dry_run: dryRun, total_removed: 0 }) };
+  const { client, close } = await connect(kernel, pool, {
+    paperKernel, paperContentKernel, paperCacheStore, paperCacheCleanup
+  });
+  try {
+    const { tools } = await client.listTools();
+    const names = tools.map(t => t.name).sort();
+    assert.deepEqual(names, [
+      'engine_status', 'expand_paper_citations', 'fetch_page', 'fetch_paper_content',
+      'find_open_access', 'get_artifact', 'get_paper_sections', 'get_time', 'get_weather',
+      'locate_paper_content', 'lookup_paper', 'paper_cache_cleanup', 'paper_cache_stats',
+      'research_papers', 'research_problem', 'search_and_fetch', 'search_papers', 'search_web'
+    ]);
+
+    const sp = await client.callTool({ name: 'search_papers', arguments: { query: 'attention' } });
+    assert.deepEqual(JSON.parse(sp.content[0].text), { query: 'attention', papers: [] });
+    const cleanup = await client.callTool({ name: 'paper_cache_cleanup', arguments: {} });
+    assert.equal(JSON.parse(cleanup.content[0].text).dry_run, true);
+    const stats = await client.callTool({ name: 'paper_cache_stats', arguments: {} });
+    assert.equal(JSON.parse(stats.content[0].text).total_items, 2);
+  } finally {
+    await close();
+  }
+});
+
+test('bundle and research failures still release browser resources', async () => {
+  const bundleFail = makeKernel({
+    searchAndFetch: async () => {
+      const err = new Error('bundle failed');
+      err.code = 'BUNDLE_FAILED';
+      throw err;
+    }
+  });
+  {
+    const { client, close } = await connect(bundleFail.kernel, bundleFail.pool);
+    try {
+      const r = await client.callTool({
+        name: 'search_and_fetch',
+        arguments: { query: 'q', engines: ['google'] }
+      });
+      assert.equal(r.isError, true);
+    } finally {
+      await close();
+    }
+    assert.equal(bundleFail.calls.releases, 1);
+  }
+
+  const researchFail = makeKernel({
+    researchProblem: async () => {
+      const err = new Error('research failed');
+      err.code = 'RESEARCH_FAILED';
+      throw err;
+    }
+  });
+  {
+    const { client, close } = await connect(researchFail.kernel, researchFail.pool);
+    try {
+      const r = await client.callTool({
+        name: 'research_problem',
+        arguments: { problem_signature: { task: 'fail' } }
+      });
+      assert.equal(r.isError, true);
+    } finally {
+      await close();
+    }
+    assert.equal(researchFail.calls.releases, 1);
+  }
+});
+
+test('cleanup failures do not replace a successful search result', async () => {
+  const k = makeKernel();
+  k.pool.releaseSearchResources = async () => { throw new Error('cleanup exploded'); };
+  const { client, close } = await connect(k.kernel, k.pool);
+  try {
+    const r = await client.callTool({ name: 'search_web', arguments: { query: 'ok' } });
+    assert.equal(r.isError, undefined);
+    assert.equal(JSON.parse(r.content[0].text).query, 'ok');
+  } finally {
+    await close();
+  }
+});
+
+test('cache tools still register when only the cache store exists', async () => {
+  const { kernel, pool } = makeKernel();
+  const { client, close } = await connect(kernel, pool, {
+    paperCacheStore: { stats: () => ({ enabled: true, total_items: 0 }) },
+    paperCacheCleanup: { cleanup: async () => ({ dry_run: true }) }
+  });
+  try {
+    const names = (await client.listTools()).tools.map(t => t.name).sort();
+    assert.deepEqual(names, [
+      'engine_status', 'fetch_page', 'get_artifact', 'get_time', 'get_weather',
+      'paper_cache_cleanup', 'paper_cache_stats', 'research_problem', 'search_and_fetch', 'search_web'
+    ]);
+  } finally {
+    await close();
+  }
+});
+
 test('search_web happy path and browser cleanup variants', async () => {
   const happy = makeKernel();
   {
@@ -61,8 +175,8 @@ test('search_web happy path and browser cleanup variants', async () => {
     } finally {
       await close();
     }
-    assert.deepEqual(happy.calls.statuses, []);
-    assert.equal(happy.calls.releases, 0, 'no browser engines -> no cleanup');
+    assert.deepEqual(happy.calls.statuses, ['duckduckgo']);
+    assert.equal(happy.calls.releases, 1, 'implicit default includes DuckDuckGo -> cleanup');
   }
 
   const interactive = makeKernel({
@@ -94,6 +208,18 @@ test('search_web happy path and browser cleanup variants', async () => {
     assert.equal(idle.calls.releases, 1, 'non-interactive browser engines release resources');
     assert.deepEqual(idle.calls.statuses, ['google', 'bing']);
   }
+
+  const aliased = makeKernel();
+  {
+    const { client, close } = await connect(aliased.kernel, aliased.pool);
+    try {
+      await client.callTool({ name: 'search_web', arguments: { query: 'q', engines: ['default', 'duck.ai'] } });
+    } finally {
+      await close();
+    }
+    assert.deepEqual(aliased.calls.statuses, ['duckduckgo', 'duckai'], 'default and aliases resolve before cleanup');
+    assert.equal(aliased.calls.releases, 1);
+  }
 });
 
 test('kernel errors become isError content with code details', async () => {
@@ -115,6 +241,7 @@ test('kernel errors become isError content with code details', async () => {
   } finally {
     await close();
   }
+  assert.equal(failing.calls.releases, 1, 'cleanup runs when the search throws');
 });
 
 test('search tool timeout produces error content', async () => {
@@ -129,6 +256,7 @@ test('search tool timeout produces error content', async () => {
   } finally {
     await close();
   }
+  assert.equal(slow.calls.releases, 1, 'cleanup runs when the search times out');
 });
 
 test('fetch_page, get_artifact, research_problem, engine_status passthrough', async () => {
@@ -151,7 +279,7 @@ test('fetch_page, get_artifact, research_problem, engine_status passthrough', as
 
     const sf = await client.callTool({ name: 'search_and_fetch', arguments: { query: 'z', engines: ['google'] } });
     assert.equal(JSON.parse(sf.content[0].text).bundle_id, 'eb_x');
-    assert.equal(k.calls.releases, 1, 'bundle path also releases');
+    assert.equal(k.calls.releases, 2, 'research and bundle paths both release');
   } finally {
     await close();
   }

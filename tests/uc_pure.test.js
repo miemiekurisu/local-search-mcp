@@ -47,6 +47,9 @@ test('ensureDir + safeJoin traversal guard', () => {
 
 // ── config/proxy.js ─────────────────────────────────────────
 test('ProxyRouter resolve branches', () => {
+  const previousProxyFile = CONFIG.proxyProfilesFile;
+  CONFIG.proxyProfilesFile = path.join(TMP, 'missing-proxy-profiles.json');
+  try {
   const router = new ProxyRouter();
   assert.strictEqual(router.resolve('auto', 'http://example.com').proxyUrl, null);
   assert.strictEqual(router.resolve('', '').profile, 'auto');
@@ -76,6 +79,9 @@ test('ProxyRouter resolve branches', () => {
   const status = engineRouter.status();
   assert.ok(status.profiles.some(p => p.name === 'corp'));
   assert.deepStrictEqual(status.engine_proxies, { google: 'corp' });
+  } finally {
+    CONFIG.proxyProfilesFile = previousProxyFile;
+  }
 });
 
 // ── utils/normalize.js ──────────────────────────────────────

@@ -1,6 +1,12 @@
 node_modules
 data
 .git
+.github
+.claude
+tests
+docs
 *.zip
 .env
 *.log
+.tmp_*
+*.tmp

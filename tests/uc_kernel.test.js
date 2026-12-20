@@ -149,14 +149,17 @@ test('PageFetcher fetchPdf happy via pdf-parse mock + empty + invalid magic', as
   pdf.parse = async () => ({ text: 'PDF extracted text here '.repeat(30) });
   pdf.ctor = (self, opts) => self;
   pdf.load = async () => ({});
-  pdf.getText = async () => ({ text: 'PDF extracted text here '.repeat(30) });
-  pdf.getInfo = async () => ({ NPages: 7, Title: 'Pdf Doc' });
+  let destroyed = 0;
+  pdf.getText = async () => ({ text: 'PDF extracted text here '.repeat(30), total: 7 });
+  pdf.getInfo = async () => ({ total: 7, info: { Title: 'Pdf Doc' } });
+  pdf.destroy = async () => { destroyed++; };
   assert.deepStrictEqual(pdf.load, pdf.load);
   const res = await fetcher.fetchPage('https://papers.example.org/report.pdf', { mode: 'http' });
   assert.strictEqual(res.status, 'success');
   assert.strictEqual(res.fetch_mode, 'pdf');
   assert.strictEqual(res.pdf_pages, 7);
   assert.strictEqual(res.title, 'Pdf Doc');
+  assert.ok(destroyed >= 1, 'PDFParse.destroy() must run after a successful parse');
 
   // <20 chars → extraction empty
   st.responses.length = 0;
@@ -174,6 +177,24 @@ test('PageFetcher fetchPdf happy via pdf-parse mock + empty + invalid magic', as
   st.responses.push(makeResp({ status: 200, chunks: [Buffer.from('NOTAPDF junk')], headers: { 'content-type': 'application/pdf' } }));
   const invalid = await fetcher.fetchHttp('https://papers.example.org/corrupt.pdf', {});
   assert.strictEqual(invalid.failure_code, 'INVALID_PDF');
+});
+
+test('PageFetcher rejects an oversized PDF from content-length before buffering', async () => {
+  const fetcher = new PageFetcher({ proxyRouter, browserPool: makeBrowserPoolStub(), artifactStore: store });
+  st.responses.length = 0;
+  const resp = makeResp({
+    status: 200,
+    chunks: [],
+    headers: {
+      'content-type': 'application/pdf',
+      'content-length': String(201 * 1024 * 1024)
+    }
+  });
+  st.responses.push(resp);
+  const res = await fetcher.fetchHttp('https://papers.example.org/huge.pdf', {});
+  assert.strictEqual(res.status, 'failed');
+  assert.strictEqual(res.failure_code, 'PDF_TOO_LARGE');
+  assert.strictEqual(resp.body.cancelled, true, 'oversized body must be cancelled without reading it');
 });
 
 test('PageFetcher fetchBrowser success + captcha path via stub pool', async () => {

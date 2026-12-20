@@ -1,6 +1,7 @@
 import './helpers/mocks.mjs';
 
 process.env.PDF_BODY_TIMEOUT_MS = '150';
+process.env.LOW_POWER_DEVICE = 'false';
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -133,7 +134,8 @@ test('pdf happy path, title from url, invalid pdf, parse error, too large, timeo
   const pdfStub = (getTextResult, infoResult) => ({
     load: async () => ({}),
     getText: async () => getTextResult,
-    getInfo: async () => infoResult
+    getInfo: async () => infoResult,
+    destroy: async () => {}
   });
   pdfState.ctor = () => pdfStub({ text: 'extracted pdf body text '.repeat(30) }, { Title: ' Doc Title ', NPages: 5 });
   const pf = makePool();

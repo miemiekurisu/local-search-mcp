@@ -26,6 +26,23 @@ export const BROWSER_SESSION_CATALOG = {
     engine: 'bing',
     homeUrl: 'https://www.bing.com/?setlang=en',
     loginUrl: 'https://login.live.com/'
+  },
+  // DuckDuckGo uses the normal homepage form in the shared Chromium. It has no
+  // account, but the session entry still gives noVNC/manual recovery and status
+  // endpoints a stable home URL and keeps its cookies scoped to DuckDuckGo hosts.
+  duckduckgo: {
+    id: 'duckduckgo',
+    label: 'DuckDuckGo',
+    engine: 'duckduckgo',
+    homeUrl: 'https://duckduckgo.com/',
+    loginUrl: 'https://duckduckgo.com/'
+  },
+  duckai: {
+    id: 'duckai',
+    label: 'Duck.ai',
+    engine: 'duckai',
+    homeUrl: 'https://duck.ai/',
+    loginUrl: 'https://duck.ai/'
   }
 };
 

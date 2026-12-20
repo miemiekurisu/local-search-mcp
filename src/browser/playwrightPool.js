@@ -101,7 +101,11 @@ const REAP_FOREIGN_BLANK_PAGES = process.env.BROWSER_REAP_FOREIGN_BLANK_PAGES ==
 // already-open tabs a re-attach interrogates to prove ownership of them.
 const PAGE_OWNERSHIP_MAX = envInt('PAGE_OWNERSHIP_MAX', 256, 16);
 const FOREIGN_PROBE_MAX_PAGES = 32;
-const BROWSER_SIMULATE_BROWSING = process.env.BROWSER_SIMULATE_BROWSING !== 'false';
+// Explicit env wins; otherwise low-power hosts skip human-like scrolling, which
+// costs extra CPU/GPU work and can spawn TabGuard tabs.
+const BROWSER_SIMULATE_BROWSING = process.env.BROWSER_SIMULATE_BROWSING
+  ? process.env.BROWSER_SIMULATE_BROWSING !== 'false'
+  : !LOW_POWER_DEVICE;
 const BROWSER_SCROLL_DELAY_MIN_MS = envInt('BROWSER_SCROLL_DELAY_MIN_MS', LOW_POWER_DEVICE ? 120 : 200, 20);
 const BROWSER_SCROLL_DELAY_MAX_MS = envInt('BROWSER_SCROLL_DELAY_MAX_MS', LOW_POWER_DEVICE ? 350 : 700, 50);
 // Restoring a saved session's localStorage opens one page per stored origin and
@@ -167,7 +171,9 @@ function randomViewport() {
 }
 
 function envInt(name, fallback, min) {
-  const n = Number(process.env[name]);
+  const raw = process.env[name];
+  if (raw === undefined || raw === null || raw === '') return fallback;
+  const n = Number(raw);
   if (!Number.isFinite(n)) return fallback;
   return Math.max(min, Math.floor(n));
 }
@@ -603,6 +609,12 @@ export class PlaywrightPool {
     // Set by close(): a sweep scheduled just before shutdown must not run against a
     // browser that is being torn down, and must not re-arm its own timer.
     this._shuttingDown = false;
+    // First connect/launch must be single-flight. Without these, N MCP clients that
+    // arrive while the pool is cold each start their own CDP connect or Chromium
+    // launch, then all but one result is discarded -- a connection storm that looks
+    // exactly like a hung queue.
+    this._browserConnectPromise = null;
+    this._browserLaunchPromise = null;
     // Creation calls that have not answered yet. close() drains these for a bounded
     // moment so a page/context materialising during shutdown is adopted and retired
     // instead of appearing after the final target sweep.
@@ -630,7 +642,17 @@ export class PlaywrightPool {
         this.resetConnectedBrowser('CDP connection is no longer active');
       }
       if (!this.connectedBrowser) {
-        await this.connectToExistingChrome();
+        if (!this._browserConnectPromise) {
+          const inFlight = this.connectToExistingChrome().finally(() => {
+            if (this._browserConnectPromise === inFlight) this._browserConnectPromise = null;
+          });
+          this._browserConnectPromise = inFlight;
+        }
+        await this._browserConnectPromise;
+        if (this._shuttingDown) {
+          this.resetConnectedBrowser('pool is shutting down');
+          throw shutdownError();
+        }
       }
       return this.connectedBrowser;
     }
@@ -639,15 +661,34 @@ export class PlaywrightPool {
       this.browser = null;
     }
     if (!this.browser) {
-      const browser = await chromium.launch(this.launchOptions());
-      browser.on('disconnected', () => {
-        if (this.browser === browser) {
-          this.browser = null;
-        }
-      });
-      this.browser = browser;
+      if (!this._browserLaunchPromise) {
+        const inFlight = this._launchBrowserOnce().finally(() => {
+          if (this._browserLaunchPromise === inFlight) this._browserLaunchPromise = null;
+        });
+        this._browserLaunchPromise = inFlight;
+      }
+      await this._browserLaunchPromise;
     }
     return this.browser;
+  }
+
+  async _launchBrowserOnce() {
+    const browser = await chromium.launch(this.launchOptions());
+    if (this._shuttingDown) {
+      try {
+        await browser.close();
+      } catch (err) {
+        console.error('[browser] failed to close browser launched during shutdown:', err.message);
+      }
+      throw shutdownError();
+    }
+    browser.on('disconnected', () => {
+      if (this.browser === browser) {
+        this.browser = null;
+      }
+    });
+    this.browser = browser;
+    return browser;
   }
 
   resetConnectedBrowser(reason) {
@@ -702,6 +743,7 @@ export class PlaywrightPool {
     console.log(`[browser] connecting to existing Chrome via CDP at ${CDP_URL}...`);
 
     while (Date.now() <= deadline) {
+      if (this._shuttingDown) throw shutdownError();
       try {
         const cdpEndpoint = await this.resolveCdpEndpoint();
         const browser = await chromium.connectOverCDP(cdpEndpoint);
@@ -719,6 +761,7 @@ export class PlaywrightPool {
         return browser;
       } catch (err) {
         lastError = err;
+        if (this._shuttingDown) throw shutdownError();
         await sleep(EXISTING_CHROME_CONNECT_RETRY_MS);
       }
     }
@@ -2630,6 +2673,32 @@ export class PlaywrightPool {
     return { released: true };
   }
 
+  // Called by MemoryGuard when the cgroup is under high pressure. Parked pages are
+  // invisible to MAX_CONCURRENT_PAGES, so they are the first thing to retire; the
+  // fuller release only runs when no task is using the pool. Shared/visible tabs are
+  // never touched here (releaseSearchResources already refuses to close them in CDP
+  // mode), so a human's noVNC session survives a pressure event.
+  async relieveMemory() {
+    let retiredKeptPages = 0;
+    for (const [key, entry] of [...this._keptPages]) {
+      if (!key.startsWith('session:')) {
+        this._keptPages.delete(key);
+        this._retireKeptEntry(entry);
+        retiredKeptPages++;
+      }
+    }
+    this._cleanupKeptPages();
+    let released = { released: false, reason: 'busy' };
+    if (this._activePageCount === 0 && this._pageWaiters.length === 0) {
+      released = await this.releaseSearchResources().catch(() => ({ released: false, reason: 'error' }));
+    }
+    return {
+      retired_kept_pages: retiredKeptPages,
+      ...released,
+      ...this.pageQueueStatus()
+    };
+  }
+
   async close({ timeoutMs } = {}) {
     const requestedTimeout = Number(timeoutMs);
     const totalMs = Number.isFinite(requestedTimeout) && requestedTimeout >= 0
@@ -2745,5 +2814,7 @@ export class PlaywrightPool {
     this._activePageCount = 0;
     this._reapedPages = 0;
     this._reapedTargets = 0;
+    this._browserConnectPromise = null;
+    this._browserLaunchPromise = null;
   }
 }

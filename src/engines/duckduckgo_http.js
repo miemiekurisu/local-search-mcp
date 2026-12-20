@@ -5,8 +5,10 @@ import { makeResult, SearchEngineError } from './base.js';
 import { abortError, signalRemainingMs } from '../utils/abort.js';
 
 // DuckDuckGo now runs through the real Chromium (Playwright/CDP) instead of a raw
-// HTTP fetch, matching the persistent-browser approach used for Google. This keeps a real
-// browser fingerprint and reuses the existing browser pool / proxy routing.
+// HTTP fetch, matching the persistent-browser approach used for Google. The normal
+// homepage form is tried first because it is the same interaction path a human uses
+// in noVNC; the static /lite and /html shapes remain cheap fallbacks for shared
+// egress IPs that challenge the main site.
 //
 // NOTE: this file keeps its historical "duckduckgo_http" filename for a smaller
 // diff / easier rollback; the engine id exposed to callers stays 'duckduckgo'.
@@ -25,7 +27,10 @@ const MIN_INTERVAL_MS = envInt('DUCKDUCKGO_MIN_INTERVAL_MS', 2000, 0);
 // tool call (and often an HTTP socket); letting hundreds of them pile up behind a
 // 2s spacing turns one slow stretch into a wall of engine timeouts. Overflow is
 // refused immediately so clients can fall back to another engine instead.
-const MAX_RATE_LIMIT_WAITERS = Math.max(1, Number(process.env.DUCKDUCKGO_MAX_QUEUED) || 8);
+const MAX_RATE_LIMIT_WAITERS = Math.max(
+  1,
+  envInt('DUCKDUCKGO_MAX_QUEUED', process.env.LOW_POWER_DEVICE === 'true' ? 2 : 8, 1)
+);
 let rateLimitQueued = 0;
 
 function randomDelay(minMs = 500, maxMs = 2000) {
@@ -176,6 +181,37 @@ function markEndpointHealthy(id) {
 // A navigation that cannot finish inside the engine's remaining budget only occupies
 // the page slot on someone else's behalf, so an attempt under this is not started.
 const MIN_ATTEMPT_BUDGET_MS = 4000;
+// A homepage form needs to load, accept input and render its client-side SERP. Below
+// this budget it is not worth taking the page slot away from the static endpoints.
+const MIN_HOMEPAGE_BUDGET_MS = 8000;
+
+const HOME_URL = 'https://duckduckgo.com/';
+const HOME_INPUT_SELECTOR = 'input[name="q"], textarea[name="q"]';
+const HOME_RESULT_SELECTOR = 'a[data-testid="result-title-a"]';
+
+// "auto" is the normal production path: human-style homepage first, static
+// endpoints only when that page cannot answer. "browser" disables the static
+// fallback entirely; "http" preserves the old ladder for diagnostics and tests.
+function duckDuckGoMode() {
+  const mode = String(process.env.DUCKDUCKGO_MODE || 'auto').trim().toLowerCase();
+  return mode === 'browser' || mode === 'http' ? mode : 'auto';
+}
+
+// DuckDuckGo's homepage currently redirects a challenged browser session to a
+// static-pages/home-error/418.html page. It is not the usual anomaly modal, so
+// classify it explicitly; otherwise a normal 200 shell would look like a parse
+// failure and the engine would wait for the full deadline.
+function homepageBlockSignal(status, url, html) {
+  if (status === 418) return 'HTTP 418 (home-error / anti-bot)';
+  if (/\/home-error\/418(?:\.html)?(?:[?#]|$)/i.test(String(url || ''))) {
+    return 'DuckDuckGo 418 home-error page';
+  }
+  const body = String(html || '');
+  if (/Unexpected error\.\s*Please try again/i.test(body) && /anonymized error code/i.test(body)) {
+    return 'DuckDuckGo home error page';
+  }
+  return null;
+}
 
 // Phase timings are kept for every search (they cost two Date.now calls per step) but
 // only printed for one slow enough to be interesting. They also travel with a failure
@@ -261,6 +297,7 @@ function parseMainEndpoint(html, limit) {
 function serpBlockSignal(status, html) {
   if (status === 429) return 'HTTP 429 (rate limited)';
   if (status === 403) return 'HTTP 403';
+  if (status === 418) return 'HTTP 418 (anti-bot home error)';
   if (status === 202) return 'HTTP 202 (soft rate limit / challenge)';
   if (!(html || '').trim()) return 'empty body';
   if (isLikelyBlockedText(html)) return 'challenge page';
@@ -273,6 +310,74 @@ function serpBlockSignal(status, html) {
   // the modal wrapper alone still reads as a block instead of selector rot.
   if (html.includes('challenge-form')) return 'challenge-form';
   return null;
+}
+
+// Submit the query through the same form a human uses in noVNC. Keeping this on
+// the normal homepage is the point of the browser-first path: it exercises the
+// site's own JS, cookies and navigation rather than opening a static endpoint.
+async function submitHomepageQuery(page, query, timeout, { contended = false } = {}) {
+  const input = page.locator(HOME_INPUT_SELECTOR).first();
+  const visibleTimeout = Math.max(3000, Math.min(15000, timeout));
+  await input.waitFor({ state: 'visible', timeout: visibleTimeout });
+  await input.click({ timeout: Math.min(10000, visibleTimeout) });
+
+  // On a one-slot device, character-by-character typing is queue latency, not
+  // anti-bot value. Keep it for idle desktops and use fill() under pressure.
+  if (contended || process.env.LOW_POWER_DEVICE === 'true' || query.length > 300) {
+    await input.fill(query);
+  } else {
+    for (const char of query) {
+      await page.keyboard.type(char, { delay: randomDelay(20, 55) });
+      if (Math.random() < 0.04) await page.waitForTimeout(randomDelay(40, 120));
+    }
+  }
+  await input.press('Enter');
+}
+
+// Returns exactly one of { results }, { block }, { empty, url } or { error }.
+// It never throws for an ordinary page failure; the caller decides whether to
+// fall through to the static endpoints.
+async function tryHomepageSearch(page, query, limit, { timeout, contended, signal, mark }) {
+  let status = null;
+  try {
+    const response = await page.goto(HOME_URL, { waitUntil: 'domcontentloaded', timeout });
+    status = typeof response?.status === 'function' ? response.status() : null;
+    mark?.('homepage:goto');
+
+    const initialHtml = await page.content();
+    const initialBlock = homepageBlockSignal(status, page.url?.(), initialHtml) || serpBlockSignal(null, initialHtml);
+    if (initialBlock) return { block: initialBlock };
+
+    if (!contended) await page.waitForTimeout(randomDelay(250, 800));
+    await submitHomepageQuery(page, query, timeout, { contended });
+    mark?.('homepage:submit');
+
+    // The form may navigate or render in place. Both waits are bounded and are
+    // allowed to miss: the content check below is the final authority.
+    try {
+      await page.waitForLoadState?.('domcontentloaded', {
+        timeout: Math.max(2000, Math.min(12000, timeout))
+      });
+    } catch {}
+    try {
+      await page.waitForSelector?.(HOME_RESULT_SELECTOR, {
+        timeout: Math.max(1500, Math.min(8000, Math.floor(timeout / 3)))
+      });
+    } catch {}
+    if (!contended) await page.waitForTimeout(randomDelay(500, 1200));
+
+    const finalUrl = page.url?.() || '';
+    const html = await page.content();
+    const block = homepageBlockSignal(status, finalUrl, html) || serpBlockSignal(null, html);
+    if (block) return { block, url: finalUrl };
+
+    const results = parseMainEndpoint(html, limit);
+    mark?.(`homepage:parse(${results.length})`);
+    return results.length ? { results } : { empty: true, url: finalUrl };
+  } catch (err) {
+    if (signal?.aborted || err?.code === 'ABORTED' || err?.code === 'PAGE_TASK_TIMEOUT') throw err;
+    return { error: String(err?.message || err).split('\n')[0] };
+  }
 }
 
 export async function searchDuckDuckGo(query, opts = {}) {
@@ -291,14 +396,17 @@ export async function searchDuckDuckGo(query, opts = {}) {
   await rateLimitWait(signal);
   mark('rate-limit');
   const encoded = encodeURIComponent(query);
+  const baseTimeout = opts.timeoutMs || CONFIG.browserTimeoutMs || 45000;
 
   // The ladder spans three DuckDuckGo hosts, so proxy and no-proxy resolution gets
   // the zone origin rather than one specific host that may not be visited first.
   try {
     const out = await opts.browserPool.withPage({
       proxyProfile,
-      url: 'https://duckduckgo.com/',
-      closeDelayMs: [1500, 4000],
+      url: HOME_URL,
+      sessionKey: 'duckduckgo',
+      reuseSession: true,
+      closeDelayMs: [800, 2400],
       signal
     }, async (page) => {
       mark('page');
@@ -310,20 +418,53 @@ export async function searchDuckDuckGo(query, opts = {}) {
       // has failed, paying it again per attempt would multiply the exact queue delay
       // this guard exists to avoid.
       const contended = typeof opts.browserPool.isContended === 'function' && opts.browserPool.isContended();
-      const order = endpointOrder();
-      const cheapFirst = contended || cheapestFirstRequested();
-      const attempts = blockedLast(cheapFirst ? idleOrderToContended(order) : order)
-        .map((id) => ENDPOINTS[id](encoded));
-
       const tried = [];
       const blocks = [];
       const errors = [];
       const empties = [];
+
+      // Normal path: use the homepage form first, exactly like Google. The static
+      // ladder below exists for shared egress IPs where the main site challenges
+      // the browser but lite/html still answer.
+      const mode = duckDuckGoMode();
+      const remainingAtStart = signalRemainingMs(signal);
+      if (mode !== 'http' && (remainingAtStart === null || remainingAtStart >= MIN_HOMEPAGE_BUDGET_MS)) {
+        const homepageBudget = remainingAtStart === null
+          ? baseTimeout
+          : Math.min(baseTimeout, Math.max(MIN_HOMEPAGE_BUDGET_MS, Math.floor(remainingAtStart * 0.6)));
+        tried.push('homepage');
+        const home = await tryHomepageSearch(page, query, limit, {
+          timeout: homepageBudget,
+          contended,
+          signal,
+          mark
+        });
+        if (home.results) {
+          mark('homepage:ok');
+          return home.results;
+        }
+        if (home.block) blocks.push(`homepage ${home.block}`);
+        else if (home.empty) empties.push('homepage');
+        else if (home.error) errors.push(`homepage ${home.error}`);
+        mark(`homepage:${home.block ? 'block' : home.empty ? 'empty' : 'error'}`);
+      } else if (mode !== 'http') {
+        mark('homepage:budget-skip');
+      }
+
+      const order = endpointOrder();
+      const cheapFirst = contended || cheapestFirstRequested();
+      // In browser mode the static hops are intentionally disabled, but the
+      // direct main SERP stays as the same fallback Google uses after its form.
+      const endpointIds = mode === 'browser'
+        ? ['main']
+        : (cheapFirst ? idleOrderToContended(order) : order);
+      const attempts = blockedLast(endpointIds)
+        .map((id) => ENDPOINTS[id](encoded));
+
       for (let i = 0; i < attempts.length; i++) {
         const attempt = attempts[i];
         const remaining = signalRemainingMs(signal);
         if (remaining !== null && remaining < MIN_ATTEMPT_BUDGET_MS) break;
-        const baseTimeout = opts.timeoutMs || CONFIG.browserTimeoutMs || 45000;
         // One hop must not spend the whole ladder. Handing the entire deadline to the
         // first attempt means a first hop slower than that deadline never yields the page
         // to the hops behind it: on the single-core board the main SERP needed 51 s of a

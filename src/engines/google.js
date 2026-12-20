@@ -2,6 +2,7 @@ import * as cheerio from 'cheerio';
 import { CONFIG } from '../config/index.js';
 import { canonicalUrl, normalizeWhitespace, stripTrackingUrl, uniqueByUrl, isLikelyBlockedText } from '../utils/normalize.js';
 import { makeResult, SearchEngineError } from './base.js';
+import { abortError } from '../utils/abort.js';
 
 function envInt(name, fallback, min) {
   const n = Number(process.env[name]);
@@ -11,20 +12,77 @@ function envInt(name, fallback, min) {
 
 let lastRequestTime = 0;
 let rateLimitTail = Promise.resolve();
+let rateLimitQueued = 0;
 const MIN_INTERVAL_MS = envInt('GOOGLE_MIN_INTERVAL_MS', 3000, 0);
+const MAX_QUEUED = envInt('GOOGLE_MAX_QUEUED', 4, 1);
 
 function randomDelay(minMs = 500, maxMs = 2000) {
   return Math.floor(Math.random() * (maxMs - minMs) + minMs);
 }
 
-function rateLimitWait() {
-  const job = rateLimitTail.then(async () => {
-    const wait = Math.max(0, lastRequestTime + MIN_INTERVAL_MS - Date.now());
-    if (wait > 0) await new Promise(r => setTimeout(r, wait));
-    lastRequestTime = Date.now();
+function delayOrAbort(ms, signal) {
+  if (!(ms > 0)) return Promise.resolve();
+  if (signal?.aborted) return Promise.reject(abortError(signal, 'Google request aborted'));
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      cleanup();
+      reject(abortError(signal, 'Google request aborted'));
+    };
+    const cleanup = () => {
+      clearTimeout(timer);
+      if (signal) signal.removeEventListener('abort', onAbort);
+    };
+    const timer = setTimeout(() => {
+      cleanup();
+      resolve();
+    }, ms);
+    if (timer.unref) timer.unref();
+    if (signal) signal.addEventListener('abort', onAbort, { once: true });
   });
-  rateLimitTail = job.then(() => {}, () => {});
-  return job;
+}
+
+function waitWithAbort(promise, signal, message) {
+  if (!signal) return promise;
+  if (signal.aborted) return Promise.reject(abortError(signal, message));
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      cleanup();
+      reject(abortError(signal, message));
+    };
+    const cleanup = () => signal.removeEventListener('abort', onAbort);
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      value => { cleanup(); resolve(value); },
+      err => { cleanup(); reject(err); }
+    );
+  });
+}
+
+// Bounded and cancellable, mirroring the DuckDuckGo pacer. Before this, every caller
+// that explicitly asked for Google joined an unbounded promise chain; a few stdio
+// clients with dead browser tabs were enough to make "Google" look permanently hung.
+async function rateLimitWait(signal = null) {
+  if (signal?.aborted) throw abortError(signal, 'Google request aborted');
+  if (rateLimitQueued >= MAX_QUEUED) {
+    throw new SearchEngineError('GOOGLE_THROTTLED', `Google queue is full (${rateLimitQueued}/${MAX_QUEUED})`, {
+      retryable: true,
+      retry_hint: 'Too many clients asked for Google at once. Retry later, reduce parallel clients, or raise GOOGLE_MAX_QUEUED.'
+    });
+  }
+  rateLimitQueued++;
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const previous = rateLimitTail;
+  rateLimitTail = previous.then(() => gate, () => gate);
+  try {
+    await waitWithAbort(previous, signal, 'Google request aborted while queued');
+    const wait = Math.max(0, lastRequestTime + MIN_INTERVAL_MS - Date.now());
+    await delayOrAbort(wait, signal);
+    lastRequestTime = Date.now();
+  } finally {
+    rateLimitQueued--;
+    release();
+  }
 }
 
 async function extractSearchResults(page, limit) {
@@ -110,8 +168,9 @@ export async function searchGoogle(query, opts = {}) {
 
 export async function searchGoogleBrowser(query, opts = {}) {
   const limit = opts.limit || CONFIG.defaultSearchLimit;
+  const signal = opts.signal instanceof AbortSignal ? opts.signal : null;
   
-  await rateLimitWait();
+  await rateLimitWait(signal);
   
   const proxyProfile = opts.proxyProfile || 'direct';
   
@@ -119,6 +178,7 @@ export async function searchGoogleBrowser(query, opts = {}) {
   const retries = 2;
   
   for (let attempt = 0; attempt <= retries; attempt++) {
+    if (signal?.aborted) throw abortError(signal, 'Google request aborted');
     try {
       return await opts.browserPool.withPage({
         proxyProfile,
@@ -127,7 +187,7 @@ export async function searchGoogleBrowser(query, opts = {}) {
         reuseSession: true,
         closeDelayMs: [7000, 12000],
         timeoutMs: 140000,
-        signal: opts.signal || null
+        signal
       }, async (page) => {
         let parsed;
         try {
@@ -147,6 +207,7 @@ export async function searchGoogleBrowser(query, opts = {}) {
       });
     } catch (err) {
       lastError = err;
+      if (signal?.aborted || err.code === 'ABORTED') break;
       if (err.code === 'ENGINE_BLOCKED' || err.code === 'BROWSER_UNAVAILABLE') break;
     }
   }

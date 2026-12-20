@@ -1,6 +1,7 @@
 // Page-slot semaphore behaviour under multi-client load: strict FIFO, no
 // oversubscription, bounded + cancellable queue, and a soft session-context cap.
 // Env must be set before the pool module is imported (read at load time).
+process.env.LOW_POWER_DEVICE = 'false';
 process.env.MAX_CONCURRENT_PAGES = '1';
 process.env.MAX_PAGE_QUEUE_WAITERS = '3';
 // envInt() floors this one at 1000ms, so 1000 is the shortest queue wait possible.

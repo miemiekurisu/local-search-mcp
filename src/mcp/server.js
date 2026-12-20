@@ -1,12 +1,20 @@
 import { McpServer, ResourceTemplate } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import { markSignalDeadline } from '../utils/abort.js';
+import { safeReleaseSearchResources } from '../common/searchCleanup.js';
+import { registerPaperTools } from './paperTools.js';
 
 // 默认 240s：DeepSeek + 交叉/聚合验证链在低资源设备（ARM/受限出口）实测
 // 可达 ~135s，120s 会把整链成功的结果砍成 TIMEOUT（35 号机实测）。普通
 // 引擎毫秒级返回不受影响，此值只是慢引擎的上限，仍可用同名 env 覆盖。
 const SEARCH_TOOL_TIMEOUT_MS = Math.max(500, Number(process.env.SEARCH_TOOL_TIMEOUT_MS) || 240000);
 const BUNDLE_TOOL_TIMEOUT_MS = Math.max(500, Number(process.env.BUNDLE_TOOL_TIMEOUT_MS) || 240000);
+// fetch_page used to run with *no* server-side deadline: a hung Chromium navigation
+// or a stalled 50 MB PDF read kept a page/fetch slot forever after the client gave up.
+const FETCH_TOOL_TIMEOUT_MS = Math.max(500, Number(process.env.FETCH_TOOL_TIMEOUT_MS) || 120000);
+// Multi-query research is the longest legitimate tool call. 300 s matches the schema
+// maximum; the client signal still cancels it earlier.
+const RESEARCH_TOOL_TIMEOUT_MS = Math.max(500, Number(process.env.RESEARCH_TOOL_TIMEOUT_MS) || 300000);
 
 export function createMcpServer(kernel, browserPool, { paperKernel, paperContentKernel, paperCacheStore, paperCacheCleanup } = {}) {
   const server = new McpServer(
@@ -22,12 +30,13 @@ export function createMcpServer(kernel, browserPool, { paperKernel, paperContent
         prompts: {}
       },
       instructions: [
-        'This server provides 8 tools for web search, weather, time, and evidence gathering.',
+        'This server provides core tools for web search, weather, time, and evidence gathering.',
         '',
         'Quick start:',
-        '  - Use search_web to search DuckDuckGo + Wikipedia (no login, no key). DuckDuckGo runs in the shared Chromium through an endpoint ladder; Wikipedia is plain HTTP.',
-        '  - To use Google, Bing, ChatGPT, or DeepSeek, add them to engines[] explicitly.',
-        '  - Browser-dependent engines require prior login via the noVNC browser.',
+        '  - Use search_web to search DuckDuckGo + Wikipedia (no login, no key). DuckDuckGo uses the normal homepage form in the shared Chromium, then falls back to its static endpoints; Wikipedia is plain HTTP.',
+        '  - To use Google, Bing, ChatGPT, DeepSeek, or Duck.ai, add them to engines[] explicitly.',
+        '  - Duck.ai is optional and disabled by default. It drives one Duck.ai conversation at a time in the visible Chromium; concurrent callers are bounded and may receive DUCKAI_BUSY.',
+        '  - Google/Bing use public search pages and may need manual CAPTCHA handling via the noVNC browser (http://localhost:6082). ChatGPT and DeepSeek require an existing logged-in session. DuckDuckGo and Duck.ai do not require an account.',
         '  - The browser is automatically closed after each query. It only stays open when CAPTCHA/manual intervention is needed.',
         '  - Use fetch_page to extract clean text from any URL. Supports HTML pages (mode:"auto" falls back to Playwright for JS-rendered sites like mp.weixin.qq.com) and PDF files (automatic text extraction).',
         '  - Use search_and_fetch to combine search and page fetching in one call.',
@@ -106,29 +115,17 @@ export function createMcpServer(kernel, browserPool, { paperKernel, paperContent
     };
   }
 
-  function browserEngines(args) {
-    return args?.engines?.filter?.(e => e === 'google' || e === 'bing' || e === 'chatgpt' || e === 'deepseek') || [];
-  }
-
   async function closeBrowserAfterSearch(args) {
-    const usedBrowserEngines = browserEngines(args);
-    if (usedBrowserEngines.length === 0) return;
-    const hasInteractivePage = usedBrowserEngines.some(e => {
-      const s = e === 'chatgpt' ? 'chatgpt' : e;
-      return browserPool.sessionStatus(s)?.interactive_page_url;
-    });
-    if (!hasInteractivePage) {
-      await browserPool.releaseSearchResources().catch(() => {});
-    }
+    await safeReleaseSearchResources(browserPool, kernel?.engines, args?.engines);
   }
 
   server.registerTool('search_web', {
     title: 'Search the Web',
-    description: 'Search DuckDuckGo, Wikipedia, or browser engines. Returns up to 20 search results with snippets. Can optionally auto-fetch full text from top results via fetch_top_k. To use Google/Bing/ChatGPT/DeepSeek, specify them in engines[] — Google/Bing/ChatGPT need prior login via noVNC (http://localhost:6082); DeepSeek needs a logged-in chat.deepseek.com session. DeepSeek results include the full answer (snippet), the DeepThink reasoning chain (reasoning field), and optional self-verification. No paid API required.',
+    description: 'Search DuckDuckGo, Wikipedia, or browser engines. Returns up to 20 search results with snippets. Can optionally auto-fetch full text from top results via fetch_top_k. To use Google/Bing/ChatGPT/DeepSeek/Duck.ai, specify them in engines[] — Google/Bing use public search pages and may need manual CAPTCHA handling via noVNC (http://localhost:6082); ChatGPT needs a logged-in chatgpt.com session; DeepSeek needs a logged-in chat.deepseek.com session; Duck.ai is optional, anonymous, and may depend on the exit IP. DeepSeek results include the full answer (snippet), the DeepThink reasoning chain (reasoning field), and optional self-verification. No paid API required.',
     inputSchema: {
       query: z.string().min(1).describe('Search query'),
       limit: z.number().int().min(1).max(20).optional().describe('Max results (default: 10, max: 20)'),
-      engines: z.array(z.string()).optional().describe('Engines: default uses DuckDuckGo + Wikipedia (no login, no key). Add "google", "bing", "chatgpt", or "deepseek" explicitly if logged in.'),
+      engines: z.array(z.string()).optional().describe('Engines: default uses DuckDuckGo + Wikipedia (no login, no key). Add "google", "bing", "chatgpt", "deepseek", or "duckai" explicitly as needed.'),
       fetch_top_k: z.number().int().min(0).max(20).optional().describe('Number of top results to auto-fetch full text (0 = skip fetching). Default 0. Use search_and_fetch for fetching with results.'),
       fetch_mode: z.enum(['auto', 'http', 'browser']).optional().describe('Fetch mode for full text extraction when fetch_top_k > 0. auto=try HTTP then browser fallback.'),
       proxy_profile: z.string().optional().describe('Proxy profile name (default: "auto")')
@@ -137,9 +134,9 @@ export function createMcpServer(kernel, browserPool, { paperKernel, paperContent
     const { signal, dispose } = toolSignal(extra, SEARCH_TOOL_TIMEOUT_MS);
     try {
       const result = await withTimeout(kernel.searchWeb({ ...args, signal }), SEARCH_TOOL_TIMEOUT_MS);
-      await closeBrowserAfterSearch(args);
       return jsonContent(result);
     } finally {
+      await closeBrowserAfterSearch(args);
       dispose();
     }
   }));
@@ -153,8 +150,14 @@ export function createMcpServer(kernel, browserPool, { paperKernel, paperContent
       proxy_profile: z.string().optional().describe('Proxy profile name'),
       max_chars: z.number().int().min(1000).max(100000).optional().describe('Max characters to extract')
     }
-  }, wrapHandler(async (args) => {
-    return jsonContent(await kernel.fetchPage(args));
+  }, wrapHandler(async (args, extra) => {
+    const { signal, dispose } = toolSignal(extra, FETCH_TOOL_TIMEOUT_MS);
+    try {
+      const result = await withTimeout(kernel.fetchPage({ ...args, signal }), FETCH_TOOL_TIMEOUT_MS);
+      return jsonContent(result);
+    } finally {
+      dispose();
+    }
   }));
 
   server.registerTool('search_and_fetch', {
@@ -163,7 +166,7 @@ export function createMcpServer(kernel, browserPool, { paperKernel, paperContent
     inputSchema: {
       query: z.string().min(1).describe('Search query'),
       limit: z.number().int().min(1).max(20).optional().describe('Max search results per engine'),
-      engines: z.array(z.string()).optional().describe('Engines: default uses DuckDuckGo + Wikipedia (no login, no key). Add "google", "bing", "chatgpt", or "deepseek" explicitly if logged in.'),
+      engines: z.array(z.string()).optional().describe('Engines: default uses DuckDuckGo + Wikipedia (no login, no key). Add "google", "bing", "chatgpt", "deepseek", or "duckai" explicitly as needed.'),
       fetch_top_k: z.number().int().min(1).max(20).optional().describe('Number of result pages to fetch'),
       max_chars_total: z.number().int().min(2000).max(200000).optional().describe('Total max chars across all fetched pages'),
       proxy_profile: z.string().optional().describe('Proxy profile name')
@@ -172,9 +175,9 @@ export function createMcpServer(kernel, browserPool, { paperKernel, paperContent
     const { signal, dispose } = toolSignal(extra, BUNDLE_TOOL_TIMEOUT_MS);
     try {
       const result = await withTimeout(kernel.searchAndFetch({ ...args, signal }), BUNDLE_TOOL_TIMEOUT_MS);
-      await closeBrowserAfterSearch(args);
       return jsonContent(result);
     } finally {
+      await closeBrowserAfterSearch(args);
       dispose();
     }
   }));
@@ -202,8 +205,15 @@ export function createMcpServer(kernel, browserPool, { paperKernel, paperContent
         proxy_profile: z.string().optional()
       }).optional().describe('Source preference and network policy')
     }
-  }, wrapHandler(async (args) => {
-    return jsonContent(await kernel.researchProblem(args));
+  }, wrapHandler(async (args, extra) => {
+    const { signal, dispose } = toolSignal(extra, RESEARCH_TOOL_TIMEOUT_MS);
+    try {
+      const result = await withTimeout(kernel.researchProblem({ ...args, signal }), RESEARCH_TOOL_TIMEOUT_MS);
+      return jsonContent(result);
+    } finally {
+      await closeBrowserAfterSearch(args);
+      dispose();
+    }
   }));
 
   server.registerTool('get_artifact', {
@@ -314,6 +324,27 @@ export function createMcpServer(kernel, browserPool, { paperKernel, paperContent
       }
     }]
   }));
+
+  // Optional paper tools: only present when ENABLE_PAPER_TOOLS=true built the
+  // paper kernels. Cache stats/cleanup are independent of that flag, matching
+  // the documented behaviour.
+  registerPaperTools(server, {
+    paperKernel,
+    paperContentKernel,
+    paperCacheStore,
+    paperCacheCleanup
+  }, {
+    jsonContent,
+    wrapHandler,
+    toolSignal,
+    withTimeout,
+    assertHeavyAllowed: () => kernel.assertHeavyAllowed?.()
+  });
+
+  // The legacy /mcp JSON-RPC endpoint has its own dispatcher. Expose the same
+  // registry so its tool list and dispatch cannot drift from /mcp-stream again
+  // (paper tools used to be visible only on the standard transport).
+  server.getToolRegistry = () => server._registeredTools;
 
   return server;
 }

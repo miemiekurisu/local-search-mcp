@@ -24,7 +24,9 @@ test('exclusive queue serialises holders and hands the lock over', async () => {
   await Promise.all([turn('a', 30), turn('b', 20), turn('c', 10)]);
   assert.strictEqual(peak, 1, 'two holders were active at once');
   assert.deepStrictEqual(order, ['start:a', 'end:a', 'start:b', 'end:b', 'start:c', 'end:c']);
-  assert.deepStrictEqual(queue.status(), { name: 'chatgpt', busy: false, queued: 0, max_queued: 4 });
+  assert.deepStrictEqual(queue.status(), {
+    name: 'chatgpt', busy: false, queued: 0, max_queued: 4, timeout_ms: 0
+  });
 });
 
 test("release is idempotent and cannot free the current holder", async () => {
@@ -102,4 +104,18 @@ test('a queued waiter that never had a signal still waits normally', async () =>
   const release = await pending;
   assert.strictEqual(started, true);
   release();
+});
+
+test('an opted-in queue wait expires and frees its place', async () => {
+  const queue = new ExclusiveQueue({ name: 'duckai', maxQueued: 1, busyCode: 'DUCKAI_BUSY', timeoutMs: 20 });
+  const holder = await queue.acquire();
+  await assert.rejects(queue.acquire(), (err) => {
+    assert.strictEqual(err.code, 'DUCKAI_BUSY');
+    assert.match(err.message, /queue timed out/);
+    assert.strictEqual(err.details.waited_ms, 20);
+    return true;
+  });
+  assert.strictEqual(queue.status().queued, 0, 'the expired waiter left the queue');
+  holder();
+  assert.strictEqual(queue.busy, false);
 });

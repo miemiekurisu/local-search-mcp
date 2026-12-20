@@ -2,7 +2,17 @@
 set -euo pipefail
 
 DISPLAY_NUMBER="${DISPLAY:-:99}"
-SCREEN_GEOMETRY="${LOCAL_SEARCH_SCREEN_GEOMETRY:-1920x1080x24}"
+LOW_POWER_DEVICE="${LOW_POWER_DEVICE:-false}"
+# A 1080p Xvfb framebuffer costs ~8 MB per screen plus a larger Chromium compositor
+# surface. Low-power deployments do not need that and should not pay for it by default.
+if [[ "${LOW_POWER_DEVICE}" == "true" ]]; then
+  DEFAULT_SCREEN_GEOMETRY="1280x720x24"
+  DEFAULT_RENDERER_LIMIT=2
+else
+  DEFAULT_SCREEN_GEOMETRY="1920x1080x24"
+  DEFAULT_RENDERER_LIMIT=4
+fi
+SCREEN_GEOMETRY="${LOCAL_SEARCH_SCREEN_GEOMETRY:-${DEFAULT_SCREEN_GEOMETRY}}"
 VNC_PORT="${LOCAL_SEARCH_VNC_PORT:-5900}"
 NOVNC_PORT="${LOCAL_SEARCH_NOVNC_PORT:-6080}"
 VNC_LISTEN="${LOCAL_SEARCH_VNC_LISTEN:-0.0.0.0}"
@@ -27,9 +37,9 @@ SUPERVISOR_CHECK_INTERVAL="${LOCAL_SEARCH_SUPERVISOR_CHECK_INTERVAL:-2}"
 # On a 2 GB host that can leave dozens of renderers alive after the Node-side page
 # ledger is already empty. This is a dedicated browser, so cap the process pool
 # independently of the page-slot limit.
-VISIBLE_BROWSER_RENDERER_LIMIT="${VISIBLE_BROWSER_RENDERER_LIMIT:-4}"
+VISIBLE_BROWSER_RENDERER_LIMIT="${VISIBLE_BROWSER_RENDERER_LIMIT:-${DEFAULT_RENDERER_LIMIT}}"
 if ! [[ "${VISIBLE_BROWSER_RENDERER_LIMIT}" =~ ^[1-9][0-9]*$ ]]; then
-  VISIBLE_BROWSER_RENDERER_LIMIT=4
+  VISIBLE_BROWSER_RENDERER_LIMIT="${DEFAULT_RENDERER_LIMIT}"
 fi
 # CDP is the only control plane used by the Node app. A live Chromium process with
 # a wedged DevTools endpoint is therefore a dead browser even though waitpid still
@@ -428,6 +438,15 @@ CHROMIUM_ARGS=(
   "--no-first-run"
   "--no-default-browser-check"
   "--disable-dev-shm-usage"
+  # This browser exists for text extraction, not GPU rendering. Software compositing
+  # avoids a GPU process and its buffers on a small host.
+  "--disable-gpu"
+  "--disable-breakpad"
+  # Per-renderer V8 heap ceiling. Chromium otherwise sizes the heap from physical RAM
+  # and can let one heavy page grow into the host's entire memory budget.
+  "--js-flags=--max-old-space-size=256"
+  "--disk-cache-size=${VISIBLE_BROWSER_DISK_CACHE_BYTES:-67108864}"
+  "--media-cache-size=${VISIBLE_BROWSER_MEDIA_CACHE_BYTES:-16777216}"
   "--renderer-process-limit=${VISIBLE_BROWSER_RENDERER_LIMIT}"
   "--disable-blink-features=AutomationControlled"
   "--disable-infobars"
@@ -442,7 +461,7 @@ CHROMIUM_ARGS=(
 )
 
 UBLOCK_DIR="/app/extensions/ublock-origin"
-if [ -d "${UBLOCK_DIR}" ]; then
+if [ "${VISIBLE_BROWSER_UBLOCK:-true}" != "false" ] && [ -d "${UBLOCK_DIR}" ]; then
   CHROMIUM_ARGS+=("--disable-extensions-except=${UBLOCK_DIR}")
   CHROMIUM_ARGS+=("--load-extension=${UBLOCK_DIR}")
 fi

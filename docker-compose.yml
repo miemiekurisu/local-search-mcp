@@ -9,8 +9,13 @@ services:
        - PORT=${PORT:-8765}
        - PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
        - DEFAULT_SEARCH_LIMIT=10
-       - MAX_FETCH_CONCURRENCY=3
        - SEARCH_HEADLESS=false
+       # Node/V8 and glibc allocator bounds. On a 3.7 GB host an unbounded V8 heap
+       # plus per-thread malloc arenas is how one browser fan-out turns into a freeze.
+       # --expose-gc lets MemoryGuard run a throttled full GC at critical pressure;
+       # without it global.gc is undefined and the last relief step is a no-op.
+       - NODE_OPTIONS=${NODE_OPTIONS:---max-old-space-size=512 --expose-gc}
+       - MALLOC_ARENA_MAX=${MALLOC_ARENA_MAX:-2}
        - BROWSER_STATE_DIR=/data/browser-state
        - USE_EXISTING_CHROME=true
        - CDP_URL=${CDP_URL:-http://127.0.0.1:9224}
@@ -20,7 +25,11 @@ services:
        - VISIBLE_BROWSER_START_URL=${VISIBLE_BROWSER_START_URL:-about:blank}
        # Hard cap for Chromium renderer processes. The Node page ledger can be empty
        # while Chromium still holds dozens of renderers on a low-memory host.
-       - VISIBLE_BROWSER_RENDERER_LIMIT=${VISIBLE_BROWSER_RENDERER_LIMIT:-4}
+       # Empty means "let start.sh decide from LOW_POWER_DEVICE" (2 low-power, 4 otherwise).
+       - VISIBLE_BROWSER_RENDERER_LIMIT=${VISIBLE_BROWSER_RENDERER_LIMIT:-}
+       - VISIBLE_BROWSER_UBLOCK=${VISIBLE_BROWSER_UBLOCK:-true}
+       - VISIBLE_BROWSER_DISK_CACHE_BYTES=${VISIBLE_BROWSER_DISK_CACHE_BYTES:-67108864}
+       - VISIBLE_BROWSER_MEDIA_CACHE_BYTES=${VISIBLE_BROWSER_MEDIA_CACHE_BYTES:-16777216}
        # Restart the visible browser when its DevTools endpoint stops answering.
        - VISIBLE_BROWSER_CDP_PROBE_INTERVAL=${VISIBLE_BROWSER_CDP_PROBE_INTERVAL:-5}
        - VISIBLE_BROWSER_CDP_PROBE_TIMEOUT=${VISIBLE_BROWSER_CDP_PROBE_TIMEOUT:-2}
@@ -41,8 +50,11 @@ services:
        # Browser concurrency & timeouts. 低内存/ARM 设备在 .env 设
        # LOW_POWER_DEVICE=true，并把并发降到 1（MAX_CONCURRENT_PAGES/MAX_SESSION_CONTEXTS/MAX_FETCH_CONCURRENCY）。
        - LOW_POWER_DEVICE=${LOW_POWER_DEVICE:-false}
-       - MAX_CONCURRENT_PAGES=${MAX_CONCURRENT_PAGES:-2}
-       - MAX_SESSION_CONTEXTS=${MAX_SESSION_CONTEXTS:-1}
+       # Empty means "let the app decide from LOW_POWER_DEVICE". A hardcoded
+       # default here used to override LOW_POWER_DEVICE=true and silently keep 2
+       # page slots / 3 concurrent fetches.
+       - MAX_CONCURRENT_PAGES=${MAX_CONCURRENT_PAGES:-}
+       - MAX_SESSION_CONTEXTS=${MAX_SESSION_CONTEXTS:-}
        - BROWSER_TIMEOUT_MS=${BROWSER_TIMEOUT_MS:-45000}
        - EXISTING_CHROME_CONNECT_TIMEOUT_MS=${EXISTING_CHROME_CONNECT_TIMEOUT_MS:-60000}
        - PAGE_CREATE_TIMEOUT_MS=${PAGE_CREATE_TIMEOUT_MS:-15000}
@@ -53,12 +65,37 @@ services:
        - BROWSER_POOL_SHUTDOWN_TIMEOUT_MS=${BROWSER_POOL_SHUTDOWN_TIMEOUT_MS:-10000}
        - LOCAL_SEARCH_APP_STOP_GRACE_MS=${LOCAL_SEARCH_APP_STOP_GRACE_MS:-18000}
        - LOCAL_SEARCH_CHILD_STOP_GRACE_MS=${LOCAL_SEARCH_CHILD_STOP_GRACE_MS:-3000}
-       - MAX_FETCH_CONCURRENCY=${MAX_FETCH_CONCURRENCY:-3}
-       - BROWSER_SIMULATE_BROWSING=${BROWSER_SIMULATE_BROWSING:-true}
-       # DuckDuckGo: lite is the static SERP that survives shared-egress challenges.
-       - DUCKDUCKGO_ENDPOINTS=${DUCKDUCKGO_ENDPOINTS:-lite,html,main}
+       - MAX_FETCH_CONCURRENCY=${MAX_FETCH_CONCURRENCY:-}
+       - MAX_FETCH_QUEUE_WAITERS=${MAX_FETCH_QUEUE_WAITERS:-}
+       - FETCH_QUEUE_TIMEOUT_MS=${FETCH_QUEUE_TIMEOUT_MS:-}
+       - FETCH_BODY_MAX_BYTES=${FETCH_BODY_MAX_BYTES:-}
+       - PDF_MAX_BYTES=${PDF_MAX_BYTES:-}
+       - MAX_KEPT_PAGES=${MAX_KEPT_PAGES:-}
+       - KEPT_PAGE_TTL_MS=${KEPT_PAGE_TTL_MS:-}
+       - PAGE_QUEUE_TIMEOUT_MS=${PAGE_QUEUE_TIMEOUT_MS:-}
+       - MAX_PAGE_QUEUE_WAITERS=${MAX_PAGE_QUEUE_WAITERS:-}
+       - PAGE_TEARDOWN_TIMEOUT_MS=${PAGE_TEARDOWN_TIMEOUT_MS:-}
+       - PAGE_CLOSE_MIN_TEARDOWN_MS=${PAGE_CLOSE_MIN_TEARDOWN_MS:-}
+       - PAGE_REAPER_INTERVAL_MS=${PAGE_REAPER_INTERVAL_MS:-}
+       - PAGE_ORPHAN_GRACE_MS=${PAGE_ORPHAN_GRACE_MS:-}
+       # Empty means "let the app decide from LOW_POWER_DEVICE" (off on low-power,
+       # on otherwise). Random scrolling/clicks add CPU and tab churn.
+       - BROWSER_SIMULATE_BROWSING=${BROWSER_SIMULATE_BROWSING:-}
+       # DuckDuckGo: homepage-first (auto), with the cheap static ladder as fallback.
+       - DUCKDUCKGO_MODE=${DUCKDUCKGO_MODE:-auto}
+       - DUCKDUCKGO_ENDPOINTS=${DUCKDUCKGO_ENDPOINTS:-lite,html}
+       - DUCKDUCKGO_MAX_QUEUED=${DUCKDUCKGO_MAX_QUEUED:-}
        - DUCKDUCKGO_BLOCK_COOLDOWN_MS=${DUCKDUCKGO_BLOCK_COOLDOWN_MS:-600000}
        - DUCKDUCKGO_MIN_INTERVAL_MS=${DUCKDUCKGO_MIN_INTERVAL_MS:-2000}
+       # Optional Duck.ai (never part of the default engine list). One shared
+       # conversation at a time; extra callers fail fast with DUCKAI_BUSY.
+       - DUCKAI_MAX_QUEUED=${DUCKAI_MAX_QUEUED:-1}
+       - DUCKAI_QUEUE_WAIT_MS=${DUCKAI_QUEUE_WAIT_MS:-30000}
+       - DUCKAI_TIMEOUT_MS=${DUCKAI_TIMEOUT_MS:-120000}
+       - DUCKAI_MAX_INPUT_CHARS=${DUCKAI_MAX_INPUT_CHARS:-4000}
+       - DUCKAI_MAX_SNIPPET=${DUCKAI_MAX_SNIPPET:-20000}
+       - DUCKAI_POLL_MS=${DUCKAI_POLL_MS:-1500}
+       - ENGINE_TIMEOUT_MS=${ENGINE_TIMEOUT_MS:-}
        # 会话恢复：默认只恢复 cookies（登录态）。localStorage 恢复会按 origin 逐个开页面，
        # 会话文件可能含几十个无关站点导致 tab 狂切。需恢复时设 true，并限制 origin 数。
        - BROWSER_RESTORE_LOCALSTORAGE=${BROWSER_RESTORE_LOCALSTORAGE:-false}
@@ -91,8 +128,34 @@ services:
 
        # Security: Bearer token auth & rate limiting
        - MCP_BEARER_TOKEN=${MCP_BEARER_TOKEN:-}
-       - RATE_LIMIT_MAX_REQUESTS=${RATE_LIMIT_MAX_REQUESTS:-100}
+       - RATE_LIMIT_MAX_REQUESTS=${RATE_LIMIT_MAX_REQUESTS:-300}
        - RATE_LIMIT_WINDOW_MS=${RATE_LIMIT_WINDOW_MS:-60000}
+
+       # MCP session bounds. Each live session owns an McpServer + transport; 500
+       # was a server-sized default on a desktop-sized host. Idle sessions are
+       # reclaimed after the TTL and the cap evicts the least recently active.
+       - MAX_STREAMABLE_SESSIONS=${MAX_STREAMABLE_SESSIONS:-16}
+       - MAX_SSE_TRANSPORTS=${MAX_SSE_TRANSPORTS:-16}
+       - SESSION_IDLE_TTL_MS=${SESSION_IDLE_TTL_MS:-300000}
+       # A fresh initialize may not have opened its GET stream yet (openStreams=0).
+       # Only sessions idle for at least this long may be reclaimed under capacity.
+       - SESSION_EVICTION_MIN_IDLE_MS=${SESSION_EVICTION_MIN_IDLE_MS:-30000}
+       - SERVER_MAX_CONNECTIONS=${SERVER_MAX_CONNECTIONS:-}
+
+       # In-process coalescing cache (no Redis, no second daemon).
+       - REQUEST_CACHE_ENABLED=${REQUEST_CACHE_ENABLED:-true}
+       - REQUEST_CACHE_MAX_ENTRIES=${REQUEST_CACHE_MAX_ENTRIES:-}
+       - REQUEST_CACHE_MAX_BYTES=${REQUEST_CACHE_MAX_BYTES:-}
+       - REQUEST_CACHE_MAX_ENTRY_BYTES=${REQUEST_CACHE_MAX_ENTRY_BYTES:-}
+       - REQUEST_CACHE_SEARCH_TTL_MS=${REQUEST_CACHE_SEARCH_TTL_MS:-}
+       - REQUEST_CACHE_FETCH_TTL_MS=${REQUEST_CACHE_FETCH_TTL_MS:-}
+
+       # Cgroup-aware pressure guard: at critical pressure new heavy work is rejected
+       # and caches/parked pages are dropped before the kernel OOM-killer runs.
+       - MEMORY_HIGH_WATERMARK=${MEMORY_HIGH_WATERMARK:-}
+       - MEMORY_CRITICAL_WATERMARK=${MEMORY_CRITICAL_WATERMARK:-}
+       - MEMORY_GUARD_INTERVAL_MS=${MEMORY_GUARD_INTERVAL_MS:-}
+       - MEMORY_RELIEF_MIN_INTERVAL_MS=${MEMORY_RELIEF_MIN_INTERVAL_MS:-}
 
        # Paper content cache
        - PAPER_CACHE_ENABLED=${PAPER_CACHE_ENABLED:-true}
@@ -103,13 +166,13 @@ services:
        - PAPER_CACHE_SECTION_DIR=/data/cache/papers/sections
        - PAPER_CACHE_CHUNK_DIR=/data/cache/papers/chunks
        - PAPER_CACHE_TMP_DIR=/data/cache/papers/tmp
-       - PAPER_CACHE_MAX_BYTES=${PAPER_CACHE_MAX_BYTES:-10737418240}
-       - PAPER_CACHE_RAW_MAX_BYTES=${PAPER_CACHE_RAW_MAX_BYTES:-4294967296}
+       - PAPER_CACHE_MAX_BYTES=${PAPER_CACHE_MAX_BYTES:-}
+       - PAPER_CACHE_RAW_MAX_BYTES=${PAPER_CACHE_RAW_MAX_BYTES:-}
        - PAPER_CACHE_RAW_TTL_DAYS=${PAPER_CACHE_RAW_TTL_DAYS:-7}
        - PAPER_CACHE_TEXT_TTL_DAYS=${PAPER_CACHE_TEXT_TTL_DAYS:-90}
        - PAPER_CACHE_BUNDLE_TTL_DAYS=${PAPER_CACHE_BUNDLE_TTL_DAYS:-30}
-       - PAPER_FETCH_MAX_BYTES=${PAPER_FETCH_MAX_BYTES:-52428800}
-       - PAPER_FETCH_MAX_FULLTEXT_PAPERS=${PAPER_FETCH_MAX_FULLTEXT_PAPERS:-5}
+       - PAPER_FETCH_MAX_BYTES=${PAPER_FETCH_MAX_BYTES:-}
+       - PAPER_FETCH_MAX_FULLTEXT_PAPERS=${PAPER_FETCH_MAX_FULLTEXT_PAPERS:-}
        - PAPER_FETCH_PRESERVE_RAW=${PAPER_FETCH_PRESERVE_RAW:-false}
     volumes:
        - ./data:/data
@@ -119,11 +182,13 @@ services:
        - ./docker/local-search/start.sh:/usr/local/bin/start-local-search.sh:ro
     extra_hosts:
        - "host.docker.internal:host-gateway"
-    # 内存上限由 .env 的 MEM_LIMIT 控制（默认 0 = 不限制）。
+    # 内存上限由 .env 的 MEM_LIMIT 控制（默认 3g，给 3.7 GB 主机留出系统余量）。
     # 低内存/ARM 设备建议设 MEM_LIMIT=2g。CPU 节制由软件并发参数
     # （LOW_POWER_DEVICE / MAX_*_CONCURRENCY）承担——部分内核不支持 cpus/NanoCPUs。
-    shm_size: "${SHM_SIZE:-1gb}"
-    mem_limit: "${MEM_LIMIT:-0}"
+    shm_size: "${SHM_SIZE:-512m}"
+    mem_limit: "${MEM_LIMIT:-3g}"
+    memswap_limit: "${MEM_LIMIT:-3g}"
+    pids_limit: "1024"
     restart: unless-stopped
     # Give start.sh time to SIGTERM the Node app, let it close pooled tabs, then
     # finish the remaining children. The script still SIGKILLs any stuck child.

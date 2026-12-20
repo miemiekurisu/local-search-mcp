@@ -7,14 +7,25 @@ import path from 'path';
 const { ArtifactStore } = await import('../src/artifacts/artifactStore.js');
 
 let seq = 0;
-function makeStore() {
+async function makeStore() {
   seq += 1;
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), `uc-artifacts-${seq}-`));
-  return { dir, store: new ArtifactStore(dir) };
+  const store = new ArtifactStore(dir);
+  // Startup cleanup is deliberately unref'd in production so a slow disk cannot
+  // keep the process alive. Node 22's test runner may end the event loop before
+  // that deferred callback runs, so drive the same cleanup synchronously here.
+  if (store._initialCleanup) {
+    clearImmediate(store._initialCleanup);
+    store._initialCleanup = null;
+  }
+  await store._cleanupOld();
+  store._resolveInitialCleanup?.();
+  store._resolveInitialCleanup = null;
+  return { dir, store };
 }
 
-test('writeText roundtrip with metadata', () => {
-  const { dir, store } = makeStore();
+test('writeText roundtrip with metadata', async () => {
+  const { dir, store } = await makeStore();
   const ref = store.writeText('papers', 'hello artifact', { query: 'q', kind: 'paper_search_results' });
   assert.match(ref, /^artifact:\/\/papers\/papers_\d+_[0-9a-f]{12}\.txt$/);
   const out = store.read(ref);
@@ -26,8 +37,8 @@ test('writeText roundtrip with metadata', () => {
   assert.equal(meta.query, 'q');
 });
 
-test('read windowing avoids splitting multibyte chars', () => {
-  const { store } = makeStore();
+test('read windowing avoids splitting multibyte chars', async () => {
+  const { store } = await makeStore();
   // 'é' is 2 bytes, '中' is 3 bytes
   const ref = store.writeText('search', 'xé中z');
   const full = store.read(ref);
@@ -49,8 +60,8 @@ test('read windowing avoids splitting multibyte chars', () => {
   assert.equal(store.read(ref, -3, 4).text, 'xé');
 });
 
-test('read error mapping', () => {
-  const { dir, store } = makeStore();
+test('read error mapping', async () => {
+  const { dir, store } = await makeStore();
   assert.throws(() => store.read('artifact://search/missing_file.txt'), err => {
     assert.equal(err.code, 'ARTIFACT_NOT_FOUND');
     return true;
@@ -75,8 +86,8 @@ test('read error mapping', () => {
   });
 });
 
-test('cleanup removes expired files, symlinks, empty dirs; keeps fresh data', () => {
-  const { dir, store } = makeStore();
+test('cleanup removes expired files, symlinks, empty dirs; keeps fresh data', async () => {
+  const { dir, store } = await makeStore();
   const oldDir = path.join(dir, 'search');
   fs.makedirs = 0;
   fs.mkdirSync(oldDir, { recursive: true });
@@ -103,7 +114,7 @@ test('cleanup removes expired files, symlinks, empty dirs; keeps fresh data', ()
   fs.writeFileSync(alsoStale, 'x');
   fs.utimesSync(alsoStale, new Date(Date.now() - 30 * 86400e3), new Date(Date.now() - 30 * 86400e3));
 
-  store._cleanupOld();
+  await store._cleanupOld();
 
   assert.equal(fs.existsSync(oldFile), false, 'expired .txt removed');
   assert.equal(fs.existsSync(fresh), true, 'fresh .json kept');
@@ -116,8 +127,8 @@ test('cleanup removes expired files, symlinks, empty dirs; keeps fresh data', ()
   assert.equal(fs.existsSync(fullDirOfOld), false, 'emptied kind dir removed');
 });
 
-test('cleanup removes symlinks when creatable', () => {
-  const { dir, store } = makeStore();
+test('cleanup removes symlinks when creatable', async () => {
+  const { dir, store } = await makeStore();
   const kindDir = path.join(dir, 'search');
   fs.mkdirSync(kindDir, { recursive: true });
   const target = path.join(dir, 'target_outside.txt');
@@ -129,7 +140,7 @@ test('cleanup removes symlinks when creatable', () => {
   } catch {
     canSymlink = false;
   }
-  store._cleanupOld();
+  await store._cleanupOld();
   if (!canSymlink) {
     // symlink creation not permitted on this host; nothing to assert
     return;
@@ -138,15 +149,15 @@ test('cleanup removes symlinks when creatable', () => {
   assert.equal(fs.existsSync(target), true, 'symlink target untouched');
 });
 
-test('cleanup scan error swallowed when baseDir missing', () => {
-  const { dir, store } = makeStore();
+test('cleanup scan error swallowed when baseDir missing', async () => {
+  const { dir, store } = await makeStore();
   fs.rmSync(dir, { recursive: true, force: true });
-  store._cleanupOld();
+  await store._cleanupOld();
   assert.equal(fs.existsSync(dir), false);
 });
 
-test('cleanup error catch per kind dir (directory posing as .txt)', () => {
-  const { dir, store } = makeStore();
+test('cleanup error catch per kind dir (directory posing as .txt)', async () => {
+  const { dir, store } = await makeStore();
   const kindDir = path.join(dir, 'search');
   fs.mkdirSync(kindDir, { recursive: true });
   const sneakyDir = path.join(kindDir, 'sneaky.txt');
@@ -161,15 +172,15 @@ test('cleanup error catch per kind dir (directory posing as .txt)', () => {
     juncCreated = false;
   }
 
-  store._cleanupOld(); // must not throw even though unlinkSync(sneaky.txt) fails
+  await store._cleanupOld(); // must not throw even though unlinkSync(sneaky.txt) fails
   assert.equal(fs.existsSync(path.join(kindDir, 'sneaky.txt')), true, 'failed unlink leaves the suspect entry');
   if (juncCreated) {
     assert.equal(fs.existsSync(path.join(kindDir, 'link.json')), false, 'junction removed by symlink branch');
   }
 });
 
-test('read validates kind fragments', () => {
-  const { store } = makeStore();
+test('read validates kind fragments', async () => {
+  const { store } = await makeStore();
   const ref = store.writeText('papers', 'ok');
   const out = store.read(ref, 0, 2);
   assert.equal(out.text, 'ok');

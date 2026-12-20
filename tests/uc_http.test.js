@@ -170,6 +170,36 @@ test('wikipedia happy + http error + parse error', async () => {
   await assert.rejects(searchWikipedia('q', {}), { code: 'ENGINE_HTTP_ERROR' });
 });
 
+test('wikipedia aborts before request', async () => {
+  const { searchWikipedia } = await import('../src/engines/wikipedia.js');
+  const { searchCustomHtml } = await import('../src/engines/custom_html.js');
+  const ac = new AbortController();
+  ac.abort('gone');
+  const before = st.calls.length;
+  await assert.rejects(searchWikipedia('q', { signal: ac.signal }), { code: 'ABORTED' });
+  const cfg = { id: 'cest-abort', url_template: 'https://x.test/?q={{query}}', selectors: { result: 'div' } };
+  await assert.rejects(searchCustomHtml(cfg, 'q', { signal: ac.signal }), { code: 'ABORTED' });
+  assert.strictEqual(st.calls.length, before);
+});
+
+test('a mid-flight caller abort cancels the wikipedia HTTP request', async () => {
+  const { searchWikipedia } = await import('../src/engines/wikipedia.js');
+  const before = st.fetch;
+  st.fetch = (url, init) => new Promise((resolve, reject) => {
+    init.signal.addEventListener('abort', () => {
+      reject(Object.assign(new Error('aborted'), { name: 'AbortError' }));
+    }, { once: true });
+  });
+  try {
+    const ac = new AbortController();
+    const running = searchWikipedia('q', { signal: ac.signal, timeoutMs: 5000 });
+    setTimeout(() => ac.abort('client hung up'), 10);
+    await assert.rejects(running, { code: 'ABORTED' });
+  } finally {
+    st.fetch = before;
+  }
+});
+
 // ── engines/custom_html.js ──────────────────────────────────
 test('custom_html full matrix', async () => {
   const { searchCustomHtml } = await import('../src/engines/custom_html.js');
@@ -249,4 +279,14 @@ test('api_fallback without keys', async () => {
   assert.strictEqual(await searchWithFallbacks('q', 10, []), null);
   assert.strictEqual(await searchWithFallbacks('q', 10, ['brave', 'tavily', 'exa']), null);
   assert.strictEqual(st.calls.length, mark);
+});
+
+test('api_fallback refuses an aborted caller before touching the network', async () => {
+  const { searchViaApi, searchWithFallbacks } = await import('../src/engines/api_fallback.js');
+  const ac = new AbortController();
+  ac.abort('gone');
+  const before = st.calls.length;
+  await assert.rejects(searchViaApi('brave', 'q', 5, { signal: ac.signal }), { code: 'ABORTED' });
+  assert.strictEqual(await searchWithFallbacks('q', 10, [], ac.signal), null);
+  assert.strictEqual(st.calls.length, before);
 });

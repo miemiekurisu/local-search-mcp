@@ -72,7 +72,27 @@ test('health is exempt from rate limiting, rate limit and trust proxy still sepa
       assert.deepEqual(await health.json(), {
         ok: true,
         vnc: { configured: false, ok: true, reason: 'not_configured' },
-        page_pool: null
+        page_pool: null,
+        fetch_queue: null,
+        memory: null,
+        cache: null,
+        sessions: {
+          streamable: 0,
+          sse: 0,
+          streamable_inflight: 0,
+          streamable_open_streams: 0,
+          sse_inflight: 0,
+          sse_open_streams: 0,
+          streamable_limit: 16,
+          sse_limit: 16,
+          streamable_peak: 0,
+          sse_peak: 0,
+          streamable_reservations: 0,
+          sse_reservations: 0,
+          capacity_rejections: 0,
+          evictions: 0,
+          capacity_eviction_min_idle_ms: 30000
+        }
       });
     }
 
@@ -105,6 +125,8 @@ test('health is exempt from rate limiting, rate limit and trust proxy still sepa
 });
 
 test('post routes pass body to kernel and wrap errors with redaction', async () => {
+  const previousNodeEnv = process.env.NODE_ENV;
+  process.env.NODE_ENV = 'development';
   const makeErr = () => {
     const err = new Error('engine exploded');
     err.code = 'ENGINE_HTTP_ERROR';
@@ -167,7 +189,8 @@ test('post routes pass body to kernel and wrap errors with redaction', async () 
       eb = await bad.json();
       assert.equal(eb.error.stack, undefined);
     } finally {
-      delete process.env.NODE_ENV;
+      if (previousNodeEnv === undefined) delete process.env.NODE_ENV;
+      else process.env.NODE_ENV = previousNodeEnv;
     }
 
     const noArgs = await fetch(`${base}/browser_sessions/open`, { method: 'POST', headers: hdrs(), body: '{}' });
@@ -175,6 +198,8 @@ test('post routes pass body to kernel and wrap errors with redaction', async () 
     assert.deepEqual((await noArgs.json()).result, { session_id: 's1' });
     assert.deepEqual(calls.open, {});
   } finally {
+    if (previousNodeEnv === undefined) delete process.env.NODE_ENV;
+    else process.env.NODE_ENV = previousNodeEnv;
     await close(server);
   }
 });
@@ -215,7 +240,7 @@ test('mcp jsonrpc custom endpoint', async () => {
     assert.ok(timeCall.result.content[0].text.length > 10);
 
     const weather = await (await call('get_weather', { location: '' })).json();
-    assert.equal(weather.result.isError, true);
+    assert.equal(weather.error.code, -32602, 'empty location is rejected by the shared registry schema');
 
     const artifact = await (await call('get_artifact', { artifact_ref: 'artifact://search/s.txt' })).json();
     assert.deepEqual(JSON.parse(artifact.result.content[0].text), { artifact_ref: 'artifact://search/s.txt', text: 'chunk', offset: 0 });
@@ -240,14 +265,75 @@ test('mcp jsonrpc custom endpoint', async () => {
       const base2 = `http://127.0.0.1:${server2.address().port}/mcp`;
       const errRes = await fetch(base2, {
         method: 'POST', headers: hdrs(),
-        body: JSON.stringify({ jsonrpc: '2.0', id: 9, method: 'tools/call', params: { name: 'search_web', arguments: {} } })
+        body: JSON.stringify({ jsonrpc: '2.0', id: 9, method: 'tools/call', params: { name: 'search_web', arguments: { query: 'x' } } })
       });
-      assert.equal(errRes.status, 500);
+      // Tool failures follow MCP CallToolResult semantics (isError), exactly like
+      // /mcp-stream; only protocol-level faults become JSON-RPC errors.
+      assert.equal(errRes.status, 200);
       const eb = await errRes.json();
-      assert.equal(eb.error.code, -32603);
-      assert.equal(eb.error.message, 'mcp kaboom');
+      assert.equal(eb.result.isError, true);
+      assert.ok(eb.result.content[0].text.includes('mcp kaboom'));
+
+      // Registry validation must reject malformed args before the kernel runs.
+      const badParams = await (await fetch(base2, {
+        method: 'POST', headers: hdrs(),
+        body: JSON.stringify({ jsonrpc: '2.0', id: 10, method: 'tools/call', params: { name: 'search_web', arguments: {} } })
+      })).json();
+      assert.equal(badParams.error.code, -32602);
     } finally {
       await close(server2);
+    }
+  } finally {
+    await close(server);
+  }
+});
+
+test('mcp-stream is exempt from the shared per-IP rate limit while REST stays limited', async () => {
+  const { stub } = makeKernel();
+  const { app } = createApp(stub, {});
+  const server = await start(app);
+  try {
+    const base = 'http://127.0.0.1:' + server.address().port;
+    const forwardedFor = '198.51.100.42';
+    const initBody = JSON.stringify({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'initialize',
+      params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'multi-client', version: '0' } }
+    });
+    const sessions = [];
+    for (let i = 0; i < 5; i += 1) {
+      const res = await fetch(base + '/mcp-stream', {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          accept: 'application/json, text/event-stream',
+          authorization: 'Bearer secret-token',
+          'x-forwarded-for': forwardedFor
+        },
+        body: initBody
+      });
+      assert.equal(res.status, 200, 'session transports must not share the REST bucket');
+      assert.equal(res.headers.get('x-ratelimit-limit'), null);
+      await res.arrayBuffer();
+      const sid = res.headers.get('mcp-session-id');
+      assert.ok(sid);
+      sessions.push(sid);
+    }
+
+    const rest = () => fetch(base + '/engine_status', {
+      headers: { authorization: 'Bearer secret-token', 'x-forwarded-for': forwardedFor }
+    });
+    assert.equal((await rest()).status, 200);
+    assert.equal((await rest()).status, 200);
+    assert.equal((await rest()).status, 429, 'REST surface is still rate limited');
+
+    for (const sid of sessions) {
+      const closed = await fetch(base + '/mcp-stream', {
+        method: 'DELETE',
+        headers: { authorization: 'Bearer secret-token', 'mcp-session-id': sid }
+      });
+      assert.ok(closed.status === 200 || closed.status === 204 || closed.status === 202);
     }
   } finally {
     await close(server);

@@ -6,9 +6,10 @@
   "scripts": {
     "start": "node src/http_server.js",
     "mcp": "node src/mcp_server.js",
+    "mcp:proxy": "node scripts/stdio_proxy.js",
     "check": "node src/self_check.js",
     "browser:sessions": "node scripts/browser_sessions.js",
-    "test": "node --test",
+    "test": "node --import ./tests/helpers/keepalive.mjs --test",
     "coverage": "c8 --all --include src --reporter text --reporter text-summary node --test"
   },
   "dependencies": {

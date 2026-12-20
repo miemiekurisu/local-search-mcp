@@ -91,7 +91,7 @@
 
 ### 浏览器后端来源
 
-对于无法通过简单 HTTP 请求可靠访问的来源，`local-search-mcp` 可使用持久的 Chromium 浏览器。根据配置，浏览器会话用于 **DuckDuckGo**、**Bing**、**Google**、**ChatGPT Web** 和 **DeepSeek Web**。
+对于无法通过简单 HTTP 请求可靠访问的来源，`local-search-mcp` 可使用持久的 Chromium 浏览器。根据配置，浏览器会话用于 **DuckDuckGo**、**Bing**、**Google**、**ChatGPT Web**、**DeepSeek Web** 以及可选的 **Duck.ai**。
 
 部分提供方要求用户通过可选的 noVNC 界面手动登录，登录态可持久化保存在本地。
 
@@ -101,6 +101,7 @@
 
 - **ChatGPT Web** — 浏览器后端，需通过 noVNC 登录。
 - **DeepSeek Web** — 浏览器后端，需登录 `chat.deepseek.com`。可获取生成的回答（受 `DEEPSEEK_MAX_SNIPPET` 限制），并在可用时获取 DeepSeek 网页界面公开显示的推理文本。可选启用多步验证工作流（DeepSeek → Google AI → DeepSeek 综合）。
+- **Duck.ai** — 可选、匿名的浏览器引擎。它不在默认引擎列表中，同一时间只执行一个共享会话；是否可用取决于出口 IP。通过 `engines: ["duckai"]` 显式启用，超过 `DUCKAI_MAX_QUEUED` 的并发调用会收到 `DUCKAI_BUSY`。
 
 ### 附加工具
 
@@ -151,6 +152,28 @@ curl http://localhost:8765/health
 
 > **大多数 MCP 客户端，从 `http://localhost:8765/mcp-stream` 开始。**
 
+### 一个 HTTP 服务，多个客户端
+
+只运行一个 HTTP 服务，让所有 Agent 都连它。每个客户端各启动一次 `src/mcp_server.js`
+（或 stdio 入口）会各自创建一套 SearchKernel、Chromium 页面池、请求缓存和内存守卫；
+这些上限只在进程内生效，N 个客户端就会把 Chromium 和内存占用放大 N 倍。只会说 stdio
+的客户端（例如 Claude Desktop）可以用零依赖桥接保持 stdio 契约：
+
+```json
+{
+  "mcpServers": {
+    "local-search": {
+      "command": "node",
+      "args": ["<repo>/scripts/stdio_proxy.js"],
+      "env": { "LOCAL_SEARCH_MCP_URL": "http://<服务器IP>:8765/mcp-stream" }
+    }
+  }
+}
+```
+
+服务端回收空闲会话后，桥接会重新 initialize 并重放一次请求，长期空闲的客户端不会
+永久失效。
+
 ### 通用 MCP 客户端
 
 添加服务器，URL 填 `http://<服务器IP>:8765/mcp-stream`。
@@ -199,57 +222,41 @@ opencode 的 `"type": "remote"` 模式使用 SSE，请用 `http://<服务器IP>:
 
 | 引擎        | 类型     | 需要登录 | 说明                              |
 | ----------- | -------- | -------- | ------------------------------- |
-| `duckduckgo`| 浏览器   | 否       | 默认，无 Key，端点阶梯          |
+| `duckduckgo`| 浏览器   | 否       | 默认，无 Key；首页表单优先，静态阶梯回退 |
 | `wikipedia` | HTTP     | 否       | 默认，无 Key，无需浏览器        |
 | `bing`      | 浏览器   | 否       | 浏览器渲染，公开搜索            |
 | `google`    | 浏览器   | 否       | 浏览器渲染，公开搜索            |
 | `chatgpt`   | 浏览器   | 是       | 需通过 noVNC 登录               |
 | `deepseek`  | 浏览器   | 是       | 需登录 `chat.deepseek.com`      |
+| `duckai`    | 浏览器   | 否       | 可选；同一时间一个共享 Duck.ai 回答；受出口 IP 影响 |
 
 核心工作流（`duckduckgo`、`wikipedia`）无需 API Key，也无需登录。`duckduckgo` 同样驱动共享的
 Chromium：纯 HTTP 访问 DuckDuckGo 会被软封。可配置可选的 API Key 回退（Brave、Tavily、Exa、
 Google Custom Search），仅在基于页面的引擎失败时使用。
 
-### DuckDuckGo 端点阶梯
+### DuckDuckGo 模式
 
-`duckduckgo` 在同一个页面槽位内依次尝试三个 DuckDuckGo 端点，直到其中一个返回结果：
+`DUCKDUCKGO_MODE` 决定浏览器如何访问 DuckDuckGo：
 
-| 顺序 | 端点 | 本机实测（Chromium） | 为什么排在这里 |
-| ---- | ---- | -------------------- | ---------------- |
-| 1 | `lite.duckduckgo.com/lite/` | 200，约 23 KB、10 条 | 三者中最小且完全静态。共享/机房出口上主站经常返回反机器人挑战页，而 lite 仍能正常出结果，因此这里可靠性优先于 `robots.txt` 的偏好。 |
-| 2 | `html.duckduckgo.com/html/` | 200，约 32 KB、10 条；纯 HTTP 3/3 次是 202 挑战页 | 静态且便宜，但被 `Disallow`，结果来自 Bing——`ddgs` 项目把该引擎标为 `provider="bing"`——所以基本和 `bing` 重复；保留为中间回退。 |
-| 3 | `duckduckgo.com/?q=` | 200，渲染后约 170–580 KB，直链；纯 HTTP 只有约 25 KB 的空壳 | 它是 `robots.txt` 放行的 SERP（`Disallow: /lite`、`Disallow: /html` 之后 `Allow: /?*`），但结果由前端渲染、页面最重，也最常在共享 IP 上被挑战，因此降为最后一跳。 |
+| 模式 | 行为 |
+| ---- | ---- |
+| `auto`（默认） | 打开 `https://duckduckgo.com/`，在真实首页搜索框中输入并提交查询，解析渲染后的 SERP；首页被挑战、无结果或无法操作时，回退到 `DUCKDUCKGO_ENDPOINTS` 指定的静态端点。 |
+| `browser` | 首页表单优先；失败后只尝试直接访问 `main` SERP。 |
+| `http` | 跳过首页，只走静态端点阶梯，用于排障和回归测试。 |
 
-软封的形态是用 **HTTP 200 或 202** 返回一个 `anomaly-modal` 挑战页，因此状态码和响应体必须一起
-判定；否则挑战页会被解析成 0 条结果，客户端收到 `SERP_PARSE_FAILED`，看起来像选择器失效，而不是
-一个会自行恢复的限流。
+首页流程与 Google 引擎一致：导航首页、定位并点击输入框、输入查询、提交，再解析结果页；
+不走未公开的搜索 API。`DUCKDUCKGO_ENDPOINTS` 只接受 `lite`、`html`、`main`，应用默认是
+`lite,html,main`；Compose 默认使用更省的 `lite,html` 回退，因为首页流程已经访问过主站。
 
-默认顺序就是 `lite,html,main`：单槽位机器上 3.5 秒的静态页优于 9 秒的渲染并占用，也避免每次查询
-先撞上当前正在被挑战的主站。`DUCKDUCKGO_ENDPOINTS` 可覆盖该顺序。某端点返回挑战页后，会在
-`DUCKDUCKGO_BLOCK_COOLDOWN_MS`（默认 10 分钟）内被排到健康端点之后，但仍保留为最后一跳；一旦
-成功解析结果，该端点立即解除冷却。
+挑战页会综合状态码、URL 和响应体判断，例如当前首页可能跳转到
+`/static-pages/home-error/418.html`。共享或机房出口即使能在人工 noVNC 会话里正常使用，
+也可能因为 IP/指纹不同被挑战；这是上游决策，不是选择器失效。处理方式是切换
+`engine_proxies` 出口、等待冷却或改用其他引擎。本项目不实现 CAPTCHA 或反机器人绕过。
 
-三个端点都是 DuckDuckGo 自己的域名：这个设计里没有第三方镜像站，`DUCKDUCKGO_ENDPOINTS`
-也只接受 `main`/`html`/`lite` 这三个 id，写错的名字会被直接丢弃。上表是 Chromium 的实测数字，
-同一出口下纯 HTTP 会被两个 no-JS 端点回 202 挑战页、被主站回一个不含结果的 JS 空壳，
-所以该引擎不存在任何裸 HTTP 路径。
-
-连不上代理是另一种形态，不要和限流混淆：没有可用出口时容器连这三个域名都握不上手（TCP 443
-超时，容器内解析器返回的地址并不属于 DuckDuckGo），三个端点全部报导航错误而不是
-`ENGINE_BLOCKED`。这种情况先查 `LAN_PROXY_SERVER` 和 `VISIBLE_BROWSER_PROXY_SERVER`，
-再考虑是不是 DuckDuckGo 的问题。
-
-有两条规则保证某一跳不会决定整次搜索：
-
-* **单跳不能花光全部预算。** 每一跳最多拿到「剩余预算 ÷ 还未尝试的跳数」（下限 4 秒，最后一跳
-  拿走剩余全部）。单核机器上实测：主站 SERP 需要 51 秒，而预算只有 20 秒，把整段预算给第一跳
-  意味着 `html`（6 秒）和 `lite`（9 秒）永远不会被访问，客户端只剩一句
-  `Engine timed out after 20000ms`。被挑战的那一跳几乎不花时间——挑战页不到一秒就返回，阶梯继续往下。
-* **默认从最便宜且当前可靠的跳点开始**（`lite,html,main`）。被放行的主站 SERP 需要前端渲染，
-  在小机器上可能花光整个预算；它保留为回退，而不是每次查询首先付出的成本。
-
-即便如此仍被引擎级超时截断时，`failures[].details.retry_hint` 会指向服务端日志里的 `[ddg]`
-相位轨迹——只有它能区分「SERP 本身就慢」和「结果早已解析完、页面却被槽位扣着不放」。
+每个静态尝试都受剩余引擎预算限制；被挑战的端点会在 `DUCKDUCKGO_BLOCK_COOLDOWN_MS`
+内排到健康端点之后。若仍被引擎级超时截断，`failures[].details.retry_hint` 和服务端
+`[ddg]` 阶段日志可区分「导航慢」与「结果已解析但页面未释放」。代理不可用会报导航错误，
+而不是 `ENGINE_BLOCKED`；请先检查 `LAN_PROXY_SERVER` 和 `VISIBLE_BROWSER_PROXY_SERVER`。
 
 ---
 
@@ -339,15 +346,22 @@ curl -i http://localhost:8765/health
 使单个卡死的引擎无法长期霸占小机器上唯一的槽位——旧行为是一堵
 `page queue full after 60000ms`，只有重启才能恢复。
 
+不需要 Redis 或其他队列守护进程。请求缓存是带容量上限的进程内 LRU + TTL，并对相同
+请求做 single-flight 合并；页面和引擎等待者都是进程内有界 FIFO。Redis 会多一个常驻进程、
+序列化开销和故障点，却仍无法协调真正的瓶颈：Chromium 页面槽位和唯一的登录会话标签页。
+多个 MCP 客户端应连接同一个服务进程（`/mcp-stream` 或 `scripts/stdio_proxy.js`），
+这样并发限制才是共享的。
+
 | 客户端看到的报错                                | 错误码            | 含义与处理建议                                                                 |
 | ----------------------------------------------- | ----------------- | ------------------------------------------------------------------------------ |
 | `page queue full after 60000ms`                  | `PAGE_BUSY`       | 已等待 `PAGE_QUEUE_TIMEOUT_MS` 仍未拿到槽位。稍后重试，或调大 `MAX_CONCURRENT_PAGES`/该超时。 |
 | `no page slot free within the remaining Nms budget` | `PAGE_BUSY`     | 调用方自身预算（引擎时限/工具超时）短到等不到槽位，未入队即快速失败。              |
 | `page queue is full (N waiting for M slots)`     | `PAGE_QUEUE_FULL` | 等待队列已达 `MAX_PAGE_QUEUE_WAITERS`，快速失败而不是继续堆积请求。              |
 | `DuckDuckGo throttle queue is full`              | `DDG_THROTTLED`   | 超过 `DUCKDUCKGO_MAX_QUEUED` 个客户端在等 DuckDuckGo 的 2 秒最小间隔。            |
-| `DuckDuckGo blocked in Chromium (… HTTP 202 …)`   | `ENGINE_BLOCKED`    | [端点阶梯](#duckduckgo-端点阶梯)三跳全部命中挑战页。它会自行恢复：给该引擎换一条 `engine_proxies` 出口，或从 `engines[]` 中移除。 |
+| `DuckDuckGo blocked in Chromium (… HTTP 202 …)`   | `ENGINE_BLOCKED`    | 首页与[静态回退](#duckduckgo-模式)全部命中挑战页。可切换 `engine_proxies` 出口、等待冷却，或从 `engines[]` 中移除。 |
 | `DuckDuckGo was not attempted: under 4000ms of budget left` | `ENGINE_TIMEOUT` | 剩余预算装不下一跳导航，于是没有占着槽位去做注定失败的尝试。调大 `ENGINE_TIMEOUT_MS`/工具超时，或让其他引擎先回答。 |
 | `ChatGPT browser session is busy (N waiting)`    | `CHATGPT_BUSY`    | 多个客户端共用一个登录标签页，排队数超过 `CHATGPT_MAX_QUEUED`。                   |
+| `Duck.ai queue is full or wait expired`          | `DUCKAI_BUSY`     | 共享的 Duck.ai 会话忙且等待队列已满或等待超时。当前回答结束后重试；只有内存允许时才调大 `DUCKAI_MAX_QUEUED`/`DUCKAI_QUEUE_WAIT_MS`。 |
 | `search cancelled before <engine>`               | `ABORTED`         | 客户端断开或工具超时，页面已立即释放。                                            |
 
 高负载下的新行为：
@@ -412,17 +426,21 @@ curl -i http://localhost:8765/health
   遮住时，1.5-4 秒的装饰性停留会变成约 50 秒的收尾。结果是查询早已解析完成，引擎却因
   自身 20 秒截止报 `ENGINE_TIMEOUT`（正常查询被读成引擎故障），页面槽位还被占住足够久，
   下一个客户端拿到 `PAGE_BUSY`。
-- DuckDuckGo 在一个槽位内走端点阶梯，而不是只信单个 URL；它也不会启动一跳注定跑不完的导航：
+- DuckDuckGo 优先走真实首页表单，再在同一个槽位内回退静态阶梯；它也不会启动一跳注定跑不完的导航：
   宁可上报 `ENGINE_TIMEOUT`，也不先占住槽位、再报告一个并非自己造成的解析失败。慢查询或
   失败会打一行 `[ddg]` 日志，带各阶段耗时（`DUCKDUCKGO_TRACE_SLOW_MS`，默认 5000），
   同样这些阶段也会放进 `failures[].details.phases`，从而把「引擎超时」和「SERP 慢」区分开。
 - 会话 context 按 LRU 驱逐，且绝不驱逐正在执行任务的 context，
   因此并发客户端下 `MAX_SESSION_CONTEXTS=1` 也是安全的。
-- 空闲的 `/mcp-stream`、`/sse` 会话在 `SESSION_IDLE_TTL_MS` 后回收。
+- 空闲的 `/mcp-stream`、`/sse` 会话在 `SESSION_IDLE_TTL_MS` 后回收；容量满时只淘汰
+  连续空闲至少 `SESSION_EVICTION_MIN_IDLE_MS`（默认 30 秒）的会话。刚完成 initialize、
+  尚未打开 GET 流的客户端不能被 `openStreams=0` 误判为断开。全部在途时新的初始化
+  立即返回 503，长工具调用不会被容量策略误杀；`/health` 会一并报告
+  `capacity_eviction_min_idle_ms` 和其他会话计数。
 
 实时饱和度看 `engine_status` → `page_pool`
 （`active_pages` / `max_pages` / `queued_pages` / `max_queued_pages` / `session_contexts`
-/ `kept_pages` / `session_pages` / `tracked_pages` / `wedged_pages` / `reaped_pages` /
+/ `kept_pages` / `session_pages` / `tracked_pages` / `wedged_pages` / `reaped_pages`
 / `reaped_targets`）。
  `session_pages` 是各会话在可见浏览器里钉住的交互页（清扫刻意跳过它们）；
  `tracked_pages` 是池子开过、尚未确认关掉的页面，`wedged_pages` 是「已叫它关却还开着」
@@ -460,7 +478,7 @@ Agent
   ▼
 local-search-mcp
   ├── HTTP 来源（wikipedia）
-  ├── Chromium 来源（duckduckgo、bing、google、chatgpt、deepseek）
+  ├── Chromium 来源（duckduckgo、bing、google、chatgpt、deepseek、可选 duckai）
   ├── 页面抓取（HTTP + 浏览器回退）
   └── 多查询研究
 ```

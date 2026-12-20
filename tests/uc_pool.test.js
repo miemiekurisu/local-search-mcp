@@ -1,3 +1,4 @@
+process.env.LOW_POWER_DEVICE = 'false';
 process.env.MAX_CONCURRENT_PAGES = '2';
 process.env.MAX_SESSION_CONTEXTS = '2';
 process.env.PAGE_QUEUE_TIMEOUT_MS = '400';

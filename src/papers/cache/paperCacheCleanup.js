@@ -6,37 +6,65 @@ export class PaperCacheCleanup {
   constructor(store, config = CONFIG.paperCache) {
     this.store = store;
     this.config = config;
+    this._timer = null;
+  }
+
+  start(intervalMs = 6 * 60 * 60 * 1000) {
+    if (this._timer || !this.store?.enabled) return;
+    this._timer = setInterval(() => {
+      this.cleanup(false).catch(err => {
+        console.error('[local-search-mcp] paper cache cleanup failed:', err.message);
+      });
+    }, Math.max(60000, Number(intervalMs) || 6 * 60 * 60 * 1000));
+    if (this._timer.unref) this._timer.unref();
+  }
+
+  close() {
+    if (this._timer) clearInterval(this._timer);
+    this._timer = null;
   }
 
   async cleanup(dryRun = true) {
     if (!this.store.enabled) return { enabled: false };
     const steps = [];
-    steps.push(this._cleanupTmp(dryRun));
+    steps.push(await this._cleanupTmp(dryRun));
     const expired = this.store.manifest.queryExpired(new Date());
     steps.push(await this._cleanupExpired(expired, dryRun));
-    const quotaSteps = await this._enforceRawQuota(dryRun);
-    steps.push(...quotaSteps);
+    const rawQuota = await this._enforceRawQuota(dryRun);
+    steps.push(...rawQuota.steps);
+    // Entries already planned for raw-quota removal must not be counted again
+    // toward the total quota; in dry-run they still exist on disk.
+    steps.push(...await this._enforceTotalQuota(dryRun, rawQuota.removedIds));
     const summary = this._summarize(steps, dryRun);
     return summary;
   }
 
-  _cleanupTmp(dryRun) {
+  async _cleanupTmp(dryRun) {
     const tmpDir = this.config.tmpDir;
-    if (!fs.existsSync(tmpDir)) return { step: 'cleanup_tmp', removed: 0 };
     const cutoff = Date.now() - 24 * 60 * 60 * 1000;
     let removed = 0;
+    let files;
     try {
-      for (const f of fs.readdirSync(tmpDir)) {
+      files = await fs.promises.readdir(tmpDir);
+    } catch {
+      // Missing tmpDir, or the path was replaced by a file: nothing to clean.
+      return { step: 'cleanup_tmp', removed: 0, dry_run: dryRun };
+    }
+    try {
+      for (let index = 0; index < files.length; index++) {
+        const f = files[index];
         const fp = tmpDir + '/' + f;
         try {
-          const stat = fs.statSync(fp);
-          if (stat.isFile() && stat.mtimeMs < cutoff) {
-            if (!dryRun) fs.unlinkSync(fp);
+          // lstat never follows a symlink out of the cache directory.
+          const stat = await fs.promises.lstat(fp);
+          if ((stat.isFile() || stat.isSymbolicLink()) && stat.mtimeMs < cutoff) {
+            if (!dryRun) await fs.promises.unlink(fp);
             removed++;
           }
         } catch {
           /* per-file errors (e.g. vanished between readdir and stat) are skipped */
         }
+        if ((index + 1) % 100 === 0) await new Promise(resolve => setImmediate(resolve));
       }
     } catch {
       /* whole-tmpDir cleanup failure (e.g. dir replaced by a file) is skipped */
@@ -51,27 +79,58 @@ export class PaperCacheCleanup {
 
   async _enforceRawQuota(dryRun) {
     const steps = [];
-    const raws = this.store.manifest.queryByVariant('raw/pdf')
-      .concat(this.store.manifest.queryByVariant('raw/html'))
-      .concat(this.store.manifest.queryByVariant('raw/xml'))
-      .concat(this.store.manifest.queryByVariant('raw/tei'));
+    const removedIds = new Set();
+    const rawMaxBytes = Number(this.config.rawMaxBytes);
+    if (!Number.isFinite(rawMaxBytes) || rawMaxBytes <= 0) return { steps, removedIds };
+    // Cover every raw/* subtype instead of a hand-maintained list that silently
+    // stops applying when a new extractor variant is added.
+    const raws = this.store.manifest.allEntries().filter(i => i.variant.startsWith('raw/'));
     const unpinned = raws.filter(i => !i.pinned && !isExpired(i, new Date()));
     unpinned.sort((a, b) => new Date(a.last_access_at) - new Date(b.last_access_at));
     let totalBytes = 0;
     for (const item of raws) totalBytes += item.size_bytes || 0;
-    if (totalBytes <= this.config.rawMaxBytes) return [];
+    if (totalBytes <= rawMaxBytes) return { steps, removedIds };
     let freed = 0;
     const toRemove = [];
     for (const item of unpinned) {
-      if (totalBytes - freed <= this.config.rawMaxBytes) break;
+      if (totalBytes - freed <= rawMaxBytes) break;
       freed += item.size_bytes || 0;
       toRemove.push(item);
     }
     const removed = await this.store.cleanupItems(toRemove, dryRun);
     if (removed.length > 0) {
+      for (const item of removed) removedIds.add(item.id);
       steps.push({ step: 'enforce_raw_quota', removed: removed.length, bytes_freed: freed, dry_run: dryRun });
     }
-    return steps;
+    return { steps, removedIds };
+  }
+
+  // rawMaxBytes only bounds downloaded source files. Text/sections/chunks are
+  // written on every fetch and had no cap at all, so the cache could grow without
+  // limit even while reporting a healthy raw quota. Enforce the documented total
+  // budget by evicting the least recently used unpinned entries.
+  async _enforceTotalQuota(dryRun, excludedIds = new Set()) {
+    const maxBytes = Number(this.config.maxBytes);
+    if (!Number.isFinite(maxBytes) || maxBytes <= 0) return [];
+    const items = this.store.manifest.allEntries().filter(i => !excludedIds.has(i.id));
+    let totalBytes = 0;
+    for (const item of items) totalBytes += item.size_bytes || 0;
+    if (totalBytes <= maxBytes) return [];
+
+    const now = new Date();
+    const unpinned = items
+      .filter(i => !i.pinned && !isExpired(i, now))
+      .sort((a, b) => new Date(a.last_access_at || a.created_at || 0) - new Date(b.last_access_at || b.created_at || 0));
+    let freed = 0;
+    const toRemove = [];
+    for (const item of unpinned) {
+      if (totalBytes - freed <= maxBytes) break;
+      freed += item.size_bytes || 0;
+      toRemove.push(item);
+    }
+    const removed = await this.store.cleanupItems(toRemove, dryRun);
+    if (removed.length === 0) return [];
+    return [{ step: 'enforce_total_quota', removed: removed.length, bytes_freed: freed, dry_run: dryRun }];
   }
 
   _summarize(steps, dryRun) {

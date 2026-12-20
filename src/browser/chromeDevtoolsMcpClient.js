@@ -1,6 +1,11 @@
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { CONFIG } from '../config/index.js';
+import { abortError } from '../utils/abort.js';
+
+// A single callTool has no deadline in the SDK. A wedged browser makes the promise
+// never settle, which used to hold the ChatGPT turn lock until the process restarted.
+const CALL_TIMEOUT_MS = Math.max(1000, Number(process.env.CHROME_DEVTOOLS_MCP_CALL_TIMEOUT_MS) || 30000);
 
 function sanitizeEnv() {
   const env = { ...process.env };
@@ -83,10 +88,28 @@ export class ChromeDevtoolsMcpClient {
     return this.connecting;
   }
 
-  async callTool(name, args = {}) {
+  async callTool(name, args = {}, { timeoutMs = CALL_TIMEOUT_MS, signal = null } = {}) {
+    if (signal?.aborted) throw abortError(signal, `chrome-devtools-mcp ${name} aborted`);
+    let timerId;
+    let onAbort = null;
     try {
       const client = await this.connect();
-      const result = await client.callTool({ name, arguments: args });
+      if (signal?.aborted) throw abortError(signal, `chrome-devtools-mcp ${name} aborted`);
+      const timeoutP = new Promise((_, reject) => {
+        timerId = setTimeout(() => reject(Object.assign(
+          new Error(`chrome-devtools-mcp ${name} timed out after ${timeoutMs}ms`),
+          { code: 'CHROME_DEVTOOLS_MCP_TIMEOUT', details: { tool: name } }
+        )), timeoutMs);
+        if (typeof timerId?.unref === 'function') timerId.unref();
+      });
+      const contenders = [client.callTool({ name, arguments: args }), timeoutP];
+      if (signal) {
+        contenders.push(new Promise((_, reject) => {
+          onAbort = () => reject(abortError(signal, `chrome-devtools-mcp ${name} aborted`));
+          signal.addEventListener('abort', onAbort, { once: true });
+        }));
+      }
+      const result = await Promise.race(contenders);
       if (result?.isError) {
         const message = joinTextContent(result) || `chrome-devtools-mcp tool failed: ${name}`;
         throw Object.assign(new Error(message), {
@@ -101,51 +124,54 @@ export class ChromeDevtoolsMcpClient {
         err.details = { tool: name };
       }
       throw err;
+    } finally {
+      if (timerId) clearTimeout(timerId);
+      if (signal && onAbort) signal.removeEventListener('abort', onAbort);
     }
   }
 
-  async callToolText(name, args = {}) {
-    return joinTextContent(await this.callTool(name, args));
+  async callToolText(name, args = {}, opts = {}) {
+    return joinTextContent(await this.callTool(name, args, opts));
   }
 
-  async callToolJson(name, args = {}) {
-    return parseJsonCodeBlock(await this.callToolText(name, args));
+  async callToolJson(name, args = {}, opts = {}) {
+    return parseJsonCodeBlock(await this.callToolText(name, args, opts));
   }
 
-  async listPages() {
-    return parsePages(await this.callToolText('list_pages'));
+  async listPages(opts = {}) {
+    return parsePages(await this.callToolText('list_pages', {}, opts));
   }
 
-  async selectPage(pageIdx) {
-    await this.callTool('select_page', { pageIdx });
+  async selectPage(pageIdx, opts = {}) {
+    await this.callTool('select_page', { pageIdx }, opts);
   }
 
-  async newPage(url) {
-    await this.callTool('new_page', { url });
+  async newPage(url, opts = {}) {
+    await this.callTool('new_page', { url }, opts);
   }
 
-  async navigatePage(url) {
-    await this.callTool('navigate_page', { url });
+  async navigatePage(url, opts = {}) {
+    await this.callTool('navigate_page', { url }, opts);
   }
 
-  async takeSnapshot() {
-    return await this.callToolText('take_snapshot');
+  async takeSnapshot(opts = {}) {
+    return await this.callToolText('take_snapshot', {}, opts);
   }
 
-  async waitForText(text) {
-    return await this.callToolText('wait_for', { text });
+  async waitForText(text, opts = {}) {
+    return await this.callToolText('wait_for', { text }, opts);
   }
 
-  async fill(uid, value) {
-    return await this.callToolText('fill', { uid, value });
+  async fill(uid, value, opts = {}) {
+    return await this.callToolText('fill', { uid, value }, opts);
   }
 
-  async click(uid, dblClick = false) {
-    return await this.callToolText('click', { uid, dblClick });
+  async click(uid, dblClick = false, opts = {}) {
+    return await this.callToolText('click', { uid, dblClick }, opts);
   }
 
-  async evaluateJson(functionSource, args = []) {
-    return await this.callToolJson('evaluate_script', { function: functionSource, args });
+  async evaluateJson(functionSource, args = [], opts = {}) {
+    return await this.callToolJson('evaluate_script', { function: functionSource, args }, opts);
   }
 
   async close() {

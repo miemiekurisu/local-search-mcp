@@ -1,6 +1,7 @@
 process.env.GOOGLE_MIN_INTERVAL_MS = '0';
 process.env.DUCKDUCKGO_MIN_INTERVAL_MS = '0';
 process.env.DUCKDUCKGO_BLOCK_COOLDOWN_MS = '0';
+process.env.DUCKDUCKGO_MODE = 'http';
 process.env.ENGINE_TIMEOUT_MS = '20000';
 
 import { test } from 'node:test';
@@ -70,7 +71,9 @@ test('duckduckgo happy parses redirect uddg + tracking strip + dedupe', async ()
   // This case exercises redirect unwrapping and dedupe, not ladder order. Pin the
   // classic HTML SERP so a future default-order change cannot turn it into a parser test.
   const prevEndpoints = process.env.DUCKDUCKGO_ENDPOINTS;
+  const prevLowPower = process.env.LOW_POWER_DEVICE;
   process.env.DUCKDUCKGO_ENDPOINTS = 'main,html';
+  process.env.LOW_POWER_DEVICE = 'false';
   pageImpl.html = '<div class="result"><a class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Faa.example.com%2F1%3Futm_source%3Dddg">First Title</a><div class="result__snippet">snip one</div></div>' +
     '<div class="result"><a class="result__a" href="https://bb.example.com/2">Second</a></div>' +
     '<div class="result"><a class="result__a" href="https://bb.example.com/2">Second dup</a></div>';
@@ -81,6 +84,8 @@ test('duckduckgo happy parses redirect uddg + tracking strip + dedupe', async ()
   } finally {
     if (prevEndpoints === undefined) delete process.env.DUCKDUCKGO_ENDPOINTS;
     else process.env.DUCKDUCKGO_ENDPOINTS = prevEndpoints;
+    if (prevLowPower === undefined) delete process.env.LOW_POWER_DEVICE;
+    else process.env.LOW_POWER_DEVICE = prevLowPower;
   }
   assert.strictEqual(results.length, 2);
   assert.strictEqual(results[0].title, 'First Title');

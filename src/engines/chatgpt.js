@@ -1,8 +1,9 @@
-import { getChromeDevtoolsMcpClient } from '../browser/chromeDevtoolsMcpClient.js';
+import { getChromeDevtoolsMcpClient, closeChromeDevtoolsMcpClient } from '../browser/chromeDevtoolsMcpClient.js';
 import { getBrowserSession } from '../browser/sessionCatalog.js';
 import { CONFIG } from '../config/index.js';
 import { makeResult, SearchEngineError } from './base.js';
 import { ExclusiveQueue } from '../common/exclusiveQueue.js';
+import { abortError } from '../utils/abort.js';
 
 const CHATGPT_SESSION = getBrowserSession('chatgpt');
 
@@ -39,8 +40,24 @@ const TURN_COMPLETION_ACTION_PATTERNS = [
   /不好的(回复|回答)/
 ];
 
-function sleep(ms) {
-  return new Promise(resolve => setTimeout(resolve, ms));
+function sleep(ms, signal = null) {
+  if (signal?.aborted) return Promise.reject(abortError(signal, 'ChatGPT turn aborted'));
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      cleanup();
+      reject(abortError(signal, 'ChatGPT turn aborted'));
+    };
+    const cleanup = () => {
+      clearTimeout(timer);
+      if (signal) signal.removeEventListener('abort', onAbort);
+    };
+    const timer = setTimeout(() => {
+      cleanup();
+      resolve();
+    }, ms);
+    if (timer.unref) timer.unref();
+    if (signal) signal.addEventListener('abort', onAbort, { once: true });
+  });
 }
 
 function pageContent(snapshotText) {
@@ -144,7 +161,7 @@ function classifyMcpFailure(err) {
   return 'CHROME_DEVTOOLS_MCP_ERROR';
 }
 
-async function getChatState(client) {
+async function getChatState(client, signal = null) {
   return await client.evaluateJson(`() => {
     const completionPattern = /copy response|good response|bad response|read aloud|复制(响应|回答)|好的(回复|回答)|不好的(回复|回答)/i;
     const buttonLabel = button =>
@@ -209,7 +226,7 @@ async function getChatState(client) {
       notLoggedIn: /sign up for free/i.test(document.body?.innerText || ''),
       loginIntercept: /sign in is required to continue|sign in to continue/i.test(document.body?.innerText || '')
     };
-  }`);
+  }`, [], { signal });
 }
 
 function hasTurnCompletionActions(state) {
@@ -221,13 +238,14 @@ function hasTurnCompletionActions(state) {
   );
 }
 
-async function ensureSelectedChatPage(client) {
-  const pages = await client.listPages();
+async function ensureSelectedChatPage(client, signal = null) {
+  if (signal?.aborted) throw abortError(signal, 'ChatGPT turn aborted');
+  const pages = await client.listPages({ signal });
   let target = pages.find(page => page.url.includes('chatgpt.com'));
 
   if (!target) {
-    await client.newPage(CHATGPT_SESSION.homeUrl);
-    const refreshed = await client.listPages();
+    await client.newPage(CHATGPT_SESSION.homeUrl, { signal });
+    const refreshed = await client.listPages({ signal });
     target = refreshed.find(page => page.url.includes('chatgpt.com')) || refreshed[refreshed.length - 1];
   }
 
@@ -235,11 +253,11 @@ async function ensureSelectedChatPage(client) {
     throw new SearchEngineError('ENGINE_ERROR', 'chrome-devtools-mcp could not open a ChatGPT page');
   }
 
-  await client.selectPage(target.index);
+  await client.selectPage(target.index, { signal });
   // 每次强制回首页：在旧会话里续问会让基线统计失效（历史上的
   // conversation 里已经存在回复轮），也避免旧问题上下文污染新回答。
   if (!/^https:\/\/chatgpt\.com\/?([?#].*)?$/.test(target.url)) {
-    await client.navigatePage(CHATGPT_SESSION.homeUrl);
+    await client.navigatePage(CHATGPT_SESSION.homeUrl, { signal });
   }
 }
 
@@ -247,34 +265,39 @@ function stripSaidPrefix(text) {
   return String(text || '').replace(/^chatgpt said:?\s*/i, '').trim();
 }
 
-async function waitForComposer(client, timeoutMs = 30000) {
+async function waitForComposer(client, timeoutMs = 30000, signal = null) {
   const deadline = Date.now() + timeoutMs;
   let lastState = null;
 
   while (Date.now() < deadline) {
-    lastState = await getChatState(client).catch(() => lastState);
+    if (signal?.aborted) throw abortError(signal, 'ChatGPT turn aborted');
+    lastState = await getChatState(client, signal).catch((err) => {
+      if (signal?.aborted || err?.code === 'ABORTED') throw err;
+      return lastState;
+    });
     if (lastState?.composerVisible) {
       return lastState;
     }
-    await sleep(isChallengeState(lastState) ? 1500 : 1000);
+    await sleep(isChallengeState(lastState) ? 1500 : 1000, signal);
   }
 
   throw classifyLoginFailure(lastState);
 }
 
-async function sendPrompt(client, query) {
-  const snapshot = await client.takeSnapshot();
+async function sendPrompt(client, query, signal = null) {
+  if (signal?.aborted) throw abortError(signal, 'ChatGPT turn aborted');
+  const snapshot = await client.takeSnapshot({ signal });
   const composerUid = findUid(snapshot, CHAT_COMPOSER_PATTERNS);
   if (!composerUid) {
     throw new SearchEngineError('NO_INPUT', 'ChatGPT input box was not found in the browser snapshot');
   }
 
-  await client.fill(composerUid, query);
+  await client.fill(composerUid, query, { signal });
 
-  const snapshotAfterFill = await client.takeSnapshot();
+  const snapshotAfterFill = await client.takeSnapshot({ signal });
   const sendButtonUid = findUid(snapshotAfterFill, SEND_BUTTON_PATTERNS);
   if (sendButtonUid) {
-    await client.click(sendButtonUid);
+    await client.click(sendButtonUid, false, { signal });
     return;
   }
 
@@ -287,14 +310,14 @@ async function sendPrompt(client, query) {
       return { sent: true, via: 'dom-click' };
     }
     return { sent: false };
-  }`);
+  }`, [], { signal });
 
   if (!sent?.sent) {
     throw new SearchEngineError('NO_SUBMIT', 'ChatGPT submit button was not found after filling the prompt');
   }
 }
 
-async function waitForAssistantReply(client, baseline) {
+async function waitForAssistantReply(client, baseline, signal = null) {
   const baselineCount = Number(baseline?.count || 0);
   const baselineText = String(baseline?.text || '');
   const deadline = Date.now() + Math.max(CONFIG.browserTimeoutMs * 3, 90000);
@@ -305,7 +328,8 @@ async function waitForAssistantReply(client, baseline) {
   let backendFailurePolls = 0;
 
   while (Date.now() < deadline) {
-    const state = await getChatState(client);
+    if (signal?.aborted) throw abortError(signal, 'ChatGPT turn aborted');
+    const state = await getChatState(client, signal);
     if (process.env.CHATGPT_DEBUG === '1') {
       console.error(`[chatgpt][poll] composer=${state?.composerVisible} count=${state?.assistantCount} baseline=${baselineCount} busy=${state?.isGenerating} intercept=${state?.loginIntercept} url=${String(state?.url || '').slice(0, 60)} text=${JSON.stringify(String(state?.latestAssistantText || '').slice(0, 60))}`);
     }
@@ -354,7 +378,7 @@ async function waitForAssistantReply(client, baseline) {
       throw classifyLoginFailure(state);
     }
 
-    await sleep(1500);
+    await sleep(1500, signal);
   }
     /* c8 ignore start -- real-time 90s+ assistant poll deadline, not testable timely */
   throw new SearchEngineError('NO_RESPONSE', 'Timed out waiting for ChatGPT response');
@@ -378,18 +402,19 @@ export async function searchChatGPT(query, opts = {}) {
     });
   }
   try {
-    return await runChatGptTurn(query);
+    return await runChatGptTurn(query, signal);
   } finally {
     release();
   }
 }
 
-async function runChatGptTurn(query) {
+async function runChatGptTurn(query, signal = null) {
   try {
+    if (signal?.aborted) throw abortError(signal, 'ChatGPT turn aborted');
     const client = getChromeDevtoolsMcpClient();
 
-    await ensureSelectedChatPage(client);
-    const readyState = await waitForComposer(client, 30000);
+    await ensureSelectedChatPage(client, signal);
+    const readyState = await waitForComposer(client, 30000, signal);
     if (readyState.notLoggedIn) {
       // 未登录时 ChatGPT 仍允许轻量级匿名对话：继续执行，由结果标注模式，
       // 调用方按 auth_note 提示终端用户（匿名有频率/能力限制，可能触发验证码）。
@@ -398,11 +423,11 @@ async function runChatGptTurn(query) {
     const chatgptMode = readyState.notLoggedIn ? 'anonymous' : 'logged_in';
     const baselineCount = Number(readyState.assistantCount || 0);
 
-    await sendPrompt(client, query);
+    await sendPrompt(client, query, signal);
     const response = stripSaidPrefix(await waitForAssistantReply(client, {
       count: baselineCount,
       text: readyState.latestAssistantText || ''
-    }));
+    }, signal));
     const snippet = response.slice(0, 1800);
 
     return [Object.assign(makeResult({
@@ -418,6 +443,13 @@ async function runChatGptTurn(query) {
         : 'ChatGPT 已登录会话。'
     })];
   } catch (err) {
+    // An aborted turn may be parked inside a DevTools call that never answers.
+    // Closing the shared client is the only bounded way to break that call; the next
+    // turn reconnects lazily.
+    if (signal?.aborted || err?.code === 'ABORTED') {
+      await closeChromeDevtoolsMcpClient().catch(() => {});
+      throw err?.code === 'ABORTED' ? err : abortError(signal, 'ChatGPT turn aborted');
+    }
     if (err instanceof SearchEngineError) {
       err.details = chatGptErrorDetails(err.details);
       throw err;

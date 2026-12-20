@@ -154,7 +154,7 @@ websockify --web=/usr/share/novnc/ "${NOVNC_PORT}" "localhost:${VNC_PORT}" >/tmp
 |---|---:|---:|---:|---|
 | MCP HTTP | 8765 | `0.0.0.0:8765` | 是 | 给本机 LLM、其他内网设备、Agent 客户端调用 |
 | MCP Streamable HTTP | 8765 `/mcp-stream` | 同 8765 | 是 | 与 MCP HTTP 共用端口 |
-| noVNC | 6080 | `127.0.0.1:6082` | 否 | 只供宿主机浏览器登录 Google/Bing/ChatGPT 等页面 |
+| noVNC | 6080 | `127.0.0.1:6082` | 否 | 只供宿主机浏览器处理 Google/Bing CAPTCHA，或登录 ChatGPT 等需要账号的页面 |
 | x11vnc | 5900 | 不发布 | 否 | 只供容器内 websockify 访问 |
 | Chromium CDP | 9224 | 不发布 | 否 | 只供容器内自动化组件访问 |
 

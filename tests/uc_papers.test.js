@@ -519,13 +519,15 @@ test('splitTextIntoSections heading modes', () => {
 
 test('pdfTextExtractor maps pdf-parse result', async () => {
   const ps = pdfParseState();
-  ps.parse = async (buf) => ({ text: `parsed ${buf.length}`, numpages: 7, info: { Title: 'PT', Author: 'PA' }, version: '1.10.100' });
+  ps.ctor = (self) => self;
+  ps.getText = async () => ({ text: 'parsed 4', total: 7 });
+  ps.getInfo = async () => ({ total: 7, info: { Title: 'PT', Author: 'PA' } });
   assert.equal(exPdf.canExtract('raw/pdf'), true);
   assert.equal(exPdf.canExtract('raw/html'), false);
   const out = await exPdf.extractPdfText(Buffer.from('xxxx'));
   assert.equal(out.text, 'parsed 4');
   assert.equal(out.pages, 7);
-  assert.equal(out.version, '1.10.100');
+  assert.equal(out.version, null);
   assert.equal(out.metadata.title, 'PT');
   assert.equal(out.metadata.author, 'PA');
   assert.equal(out.metadata.producer, null);
@@ -717,10 +719,8 @@ test('contentLocator candidates for arxiv and doi', async () => {
 test('contentKernel fetchContent happy path stores raw/text/sections', async () => {
   const { PaperContentKernel } = contentK;
   const cache = makeStubCache();
-  const cleanupCalls = [];
   const kernel = new PaperContentKernel({
-    paperCacheStore: cache,
-    paperCacheCleanup: { cleanup: async (dry) => { cleanupCalls.push(dry); return {}; } }
+    paperCacheStore: cache
   });
   st.responses.length = 0;
   st.responses.push(makeResp({ json: { openAccessPdf: { url: 'https://s2pdf.example/a.pdf' } } }));
@@ -729,7 +729,11 @@ test('contentKernel fetchContent happy path stores raw/text/sections', async () 
     text: '%PDF-1.4 dummy body',
     headers: { 'content-type': 'application/pdf' }
   }));
-  pdfParseState().parse = async () => ({ text: 'PDF body here', numpages: 3, info: { Title: 'P' } });
+  const ps = pdfParseState();
+  ps.ctor = (self) => self;
+  ps.getText = async () => ({ text: 'PDF body here', total: 3 });
+  ps.getInfo = async () => ({ total: 3, info: { Title: 'P' } });
+  ps.destroy = async () => {};
 
   const out = await kernel.fetchContent({ identifier: '2301.12345' });
   assert.equal(out.identifier_type, 'arxiv');
@@ -743,7 +747,6 @@ test('contentKernel fetchContent happy path stores raw/text/sections', async () 
   assert.deepEqual(cache.calls.storeText[0][1], 'PDF body here');
   assert.deepEqual(cache.calls.storeSections[0][1], []);
   assert.deepEqual(cache.calls.storeChunks[0][1], []);
-  assert.deepEqual(cleanupCalls, [true]);
 });
 
 test('contentKernel fetchContent failures aggregate last error', async () => {

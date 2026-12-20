@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 import os from 'node:os';
 import path from 'node:path';
 import { undiciState, makeResp } from './helpers/mocks.mjs';
+import { Semaphore } from '../src/common/semaphore.js';
 
 const und = undiciState();
 const { sectionChunker, splitTextIntoSections } = await import('../src/papers/content/sectionChunker.js');
@@ -64,6 +65,56 @@ test('documentFetcher FILE_TOO_LARGE via content-length and via stream growth', 
   await assert.rejects(() => fetcher.fetch('https://example.org/growth', { maxBytes: 30 }), (err) => err.code === 'FILE_TOO_LARGE');
 });
 
+test('DocumentFetcher checks memory pressure before taking a shared fetch slot', async () => {
+  const sem = new Semaphore({ name: 'fetch', maxConcurrent: 1, maxQueued: 1, timeoutMs: 1000 });
+  const fetcher = new DocumentFetcher({}, {
+    fetchSemaphore: sem,
+    assertHeavyAllowed: () => {
+      throw Object.assign(new Error('memory critical'), { code: 'MEMORY_PRESSURE' });
+    }
+  });
+  let downloads = 0;
+  fetcher._fetchUnlocked = async () => {
+    downloads++;
+    return {};
+  };
+
+  await assert.rejects(
+    fetcher.fetch('https://example.org/paper.pdf'),
+    err => err.code === 'MEMORY_PRESSURE'
+  );
+  assert.equal(downloads, 0);
+  assert.equal(sem.status().active, 0);
+});
+
+test('DocumentFetcher releases its slot on failure and can skip nested acquire', async () => {
+  const sem = new Semaphore({ name: 'fetch', maxConcurrent: 1, maxQueued: 1, timeoutMs: 1000 });
+  let heavyChecks = 0;
+  const fetcher = new DocumentFetcher({}, {
+    fetchSemaphore: sem,
+    assertHeavyAllowed: () => { heavyChecks++; }
+  });
+  fetcher._fetchUnlocked = async () => {
+    assert.equal(sem.status().active, 1);
+    throw new Error('download failed');
+  };
+
+  await assert.rejects(fetcher.fetch('https://example.org/fail.pdf'), /download failed/);
+  assert.equal(heavyChecks, 2);
+  assert.equal(sem.status().active, 0);
+
+  const release = await sem.acquire();
+  try {
+    fetcher._fetchUnlocked = async () => {
+      assert.equal(sem.status().active, 1);
+      return { ok: true };
+    };
+    assert.deepEqual(await fetcher.fetch('https://example.org/inside.pdf', { skipSemaphore: true }), { ok: true });
+  } finally {
+    release();
+  }
+});
+
 test('content kernel cache failure warn paths and openalex detect', async () => {
   const warns = [];
   const origWarn = console.warn;
@@ -90,7 +141,11 @@ test('content kernel cache failure warn paths and openalex detect', async () => 
 
 test('content kernel _extract pdf branch and _detectType branches', async () => {
   const { pdfParseState } = await import('./helpers/mocks.mjs');
-  pdfParseState().parse = async () => ({ text: 'pdf body extract', numpages: 2, info: {} });
+  const ps = pdfParseState();
+  ps.ctor = (self) => self;
+  ps.getText = async () => ({ text: 'pdf body extract', total: 2 });
+  ps.getInfo = async () => ({ total: 2, info: {} });
+  ps.destroy = async () => {};
   const k2 = new kernelMod.PaperContentKernel({});
   const pdfOut = await k2._extract(Buffer.from('%PDF-1.4 x'), 'raw/pdf', 'https://u');
   assert.equal(pdfOut.pages, 2);

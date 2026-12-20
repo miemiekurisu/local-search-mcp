@@ -1,5 +1,26 @@
 import { fetch, ProxyAgent } from 'undici';
 import { hostIsPrivate, assertPublicHost } from './ssrf.js';
+import { abortError } from './abort.js';
+
+// One dispatcher per proxy URL. Creating a ProxyAgent for every request leaked
+// its connection pool and sockets until the process was restarted; a long-running
+// MCP server with several proxy profiles otherwise accumulates FDs and memory.
+const proxyAgents = new Map();
+
+function getProxyAgent(proxyUrl) {
+  let agent = proxyAgents.get(proxyUrl);
+  if (!agent) {
+    agent = new ProxyAgent(proxyUrl);
+    proxyAgents.set(proxyUrl, agent);
+  }
+  return agent;
+}
+
+export async function closeHttpAgents() {
+  const agents = [...proxyAgents.values()];
+  proxyAgents.clear();
+  await Promise.allSettled(agents.map(agent => agent.close?.()));
+}
 
 const USER_AGENTS = [
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36',
@@ -66,9 +87,21 @@ function isInternalHost(hostname) {
 }
 
 export async function fetchWithTimeout(url, opts = {}) {
-  const { timeoutMs = 15000, proxyUrl = null, headers = {}, method = 'GET', body } = opts;
+  const {
+    timeoutMs = 15000,
+    proxyUrl = null,
+    headers = {},
+    method = 'GET',
+    body,
+    signal: externalSignal = null
+  } = opts;
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const relayAbort = () => controller.abort(externalSignal?.reason ?? 'caller aborted request');
+  if (externalSignal) {
+    if (externalSignal.aborted) relayAbort();
+    else externalSignal.addEventListener('abort', relayAbort, { once: true });
+  }
+  const timer = setTimeout(() => controller.abort(`request timeout after ${timeoutMs}ms`), timeoutMs);
   try {
     let currentUrl = url;
     const init = {
@@ -84,7 +117,7 @@ export async function fetchWithTimeout(url, opts = {}) {
       }
     }
     if (proxyUrl && /^https?:\/\//i.test(proxyUrl)) {
-      init.dispatcher = new ProxyAgent(proxyUrl);
+      init.dispatcher = getProxyAgent(proxyUrl);
     }
     // DNS-rebinding guard: resolve the target hostname and refuse if it maps to
     // a private/reserved address. Applied before the initial request and before
@@ -111,8 +144,17 @@ export async function fetchWithTimeout(url, opts = {}) {
       resp = await fetch(currentUrl, { ...init, method: 'GET', body: undefined });
     }
     return resp;
+  } catch (err) {
+    // Distinguish the caller giving up from the request's own deadline: the page
+    // fetcher must not fall back to Chromium after the client disconnected.
+    if (externalSignal?.aborted) throw abortError(externalSignal, 'request aborted by caller');
+    if (controller.signal.aborted) {
+      throw Object.assign(new Error(`request timed out after ${timeoutMs}ms`), { code: 'FETCH_TIMEOUT' });
+    }
+    throw err;
   } finally {
     clearTimeout(timer);
+    if (externalSignal) externalSignal.removeEventListener('abort', relayAbort);
   }
 }
 
@@ -120,10 +162,11 @@ export function contentTypeOf(resp) {
   return (resp.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
 }
 
-export async function readBodyBounded(resp, { maxBytes = 8 * 1024 * 1024, timeoutMs = 30000 } = {}) {
+export async function readBodyBounded(resp, { maxBytes = 8 * 1024 * 1024, timeoutMs = 30000, signal = null } = {}) {
   const body = resp.body;
   if (!body) return '';
   let timerId;
+  let onAbort = null;
   const timeoutP = new Promise((_, reject) => {
     timerId = setTimeout(() => {
       if (typeof body.cancel === 'function') body.cancel().catch(() => {});
@@ -131,12 +174,27 @@ export async function readBodyBounded(resp, { maxBytes = 8 * 1024 * 1024, timeou
     }, timeoutMs);
     if (typeof timerId?.unref === 'function') timerId.unref();
   });
+  // A cancelled tool call must stop pulling bytes; otherwise a 200 MB response keeps
+  // one fetch slot and its buffered chunks alive long after the client hung up.
+  const abortP = new Promise((_, reject) => {
+    if (!signal) return;
+    onAbort = () => {
+      if (typeof body.cancel === 'function') body.cancel().catch(() => {});
+      reject(abortError(signal, 'body read aborted by caller'));
+    };
+    if (signal.aborted) onAbort();
+    else signal.addEventListener('abort', onAbort, { once: true });
+  });
   try {
     return await Promise.race([
       (async () => {
         const chunks = [];
         let total = 0;
         for await (const chunk of body) {
+          if (signal?.aborted) {
+            if (typeof body.cancel === 'function') body.cancel().catch(() => {});
+            throw abortError(signal, 'body read aborted by caller');
+          }
           total += chunk.length;
           if (total > maxBytes) {
             if (typeof body.cancel === 'function') body.cancel().catch(() => {});
@@ -146,9 +204,11 @@ export async function readBodyBounded(resp, { maxBytes = 8 * 1024 * 1024, timeou
         }
         return Buffer.concat(chunks).toString('utf8');
       })(),
-      timeoutP
+      timeoutP,
+      abortP
     ]);
   } finally {
     clearTimeout(timerId);
+    if (signal && onAbort) signal.removeEventListener('abort', onAbort);
   }
 }

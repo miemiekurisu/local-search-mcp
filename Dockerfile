@@ -6,9 +6,9 @@ ENV NODE_ENV=production \
     PORT=8765 \
     ARTIFACT_DIR=/data/artifacts \
     DEFAULT_SEARCH_LIMIT=20 \
-    DEFAULT_FETCH_TOP_K=20 \
     MAX_SEARCH_LIMIT=20 \
-    MAX_FETCH_CONCURRENCY=3 \
+    NODE_OPTIONS=--max-old-space-size=512 \
+    MALLOC_ARENA_MAX=2 \
     SEARCH_HEADLESS=true \
     USE_EXISTING_CHROME=false \
     CDP_URL=http://localhost:9222 \
@@ -23,12 +23,9 @@ ENV NODE_ENV=production \
     PAPER_CACHE_SECTION_DIR=/data/cache/papers/sections \
     PAPER_CACHE_CHUNK_DIR=/data/cache/papers/chunks \
     PAPER_CACHE_TMP_DIR=/data/cache/papers/tmp \
-    PAPER_CACHE_MAX_BYTES=10737418240 \
-    PAPER_CACHE_RAW_MAX_BYTES=4294967296 \
     PAPER_CACHE_RAW_TTL_DAYS=7 \
     PAPER_CACHE_TEXT_TTL_DAYS=90 \
     PAPER_CACHE_BUNDLE_TTL_DAYS=30 \
-    PAPER_FETCH_MAX_BYTES=52428800 \
     PAPER_FETCH_PRESERVE_RAW=false
 
 RUN apt-get update \
@@ -41,7 +38,7 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 
 COPY package.json package-lock.json* ./
-RUN npm install --omit=dev
+RUN npm ci --omit=dev --no-audit --no-fund
 RUN mkdir -p "${PLAYWRIGHT_BROWSERS_PATH}" \
     && PW_VERSION=$(node -e "try { console.log(require('playwright/package.json').version) } catch (e) { console.log(require('playwright-core/package.json').version) }") \
     && echo "Installing Playwright Chromium for version ${PW_VERSION}" \

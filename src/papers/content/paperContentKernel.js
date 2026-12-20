@@ -5,22 +5,47 @@ import { canExtract as canExtractPdf, extractPdfText } from './extractors/pdfTex
 import { canExtract as canExtractHtml, extractHtmlPaper } from './extractors/htmlPaperExtractor.js';
 import { canExtract as canExtractXml, extractXmlPaper } from './extractors/xmlPaperExtractor.js';
 import { canExtract as canExtractTei, extractTei } from './extractors/teiExtractor.js';
+import { abortError } from '../../utils/abort.js';
+
+function throwIfAborted(signal) {
+  if (signal?.aborted) throw abortError(signal, 'paper content request aborted by caller');
+}
 
 export class PaperContentKernel {
-  constructor({ paperKernel, paperCacheStore, paperCacheCleanup } = {}) {
+  constructor({ paperKernel, paperCacheStore, fetchSemaphore = null, assertHeavyAllowed = null } = {}) {
     this.paperKernel = paperKernel;
     this.cache = paperCacheStore || null;
-    this.cleanup = paperCacheCleanup || null;
-    this.fetcher = new DocumentFetcher();
+    this.fetchSemaphore = fetchSemaphore;
+    this.assertHeavyAllowed = typeof assertHeavyAllowed === 'function' ? assertHeavyAllowed : null;
+    this.fetcher = new DocumentFetcher(undefined, { fetchSemaphore, assertHeavyAllowed: this.assertHeavyAllowed });
     this.locator = new PaperContentLocator(paperKernel);
+  }
+
+  async _withFetchSlot(fn, signal) {
+    throwIfAborted(signal);
+    this.assertHeavyAllowed?.();
+    if (!this.fetchSemaphore) return await fn();
+
+    let release = null;
+    try {
+      release = await this.fetchSemaphore.acquire(signal);
+      throwIfAborted(signal);
+      this.assertHeavyAllowed?.();
+      return await fn();
+    } finally {
+      release?.();
+    }
   }
 
   async locateContent(args = {}) {
     const identifier = String(args.identifier || '').trim();
     if (!identifier) throw new Error('identifier is required');
+    const signal = args.signal || null;
+    throwIfAborted(signal);
+    this.assertHeavyAllowed?.();
 
     const identifierType = args.identifier_type || this._detectType(identifier);
-    const candidates = await this.locator.locate(identifier, identifierType);
+    const candidates = await this.locator.locate(identifier, identifierType, { signal });
 
     return { identifier, identifier_type: identifierType, candidates };
   }
@@ -28,6 +53,9 @@ export class PaperContentKernel {
   async fetchContent(args = {}) {
     const identifier = String(args.identifier || '').trim();
     if (!identifier) throw new Error('identifier is required');
+    const signal = args.signal || null;
+    throwIfAborted(signal);
+    this.assertHeavyAllowed?.();
 
     const identifierType = args.identifier_type || this._detectType(identifier);
     const paperKey = args.paper_key || this._deriveKey(identifier, identifierType);
@@ -35,6 +63,7 @@ export class PaperContentKernel {
     if (this.cache && this.cache.enabled) {
       const cached = this.cache.findPaper(paperKey);
       if (cached.sections && cached.sections.length > 0) {
+        throwIfAborted(signal);
         const entry = cached.sections[0];
         const data = await this.cache.readJson(entry.id);
         if (data) {
@@ -49,7 +78,7 @@ export class PaperContentKernel {
       }
     }
 
-    const candidates = await this.locator.locate(identifier, identifierType);
+    const candidates = await this.locator.locate(identifier, identifierType, { signal });
     if (candidates.length === 0) {
       return {
         paper_key: paperKey,
@@ -62,10 +91,24 @@ export class PaperContentKernel {
 
     let lastError = null;
     for (const candidate of candidates) {
+      throwIfAborted(signal);
       try {
-        const result = await this.fetcher.fetch(candidate.url, {
-          expectedType: candidate.format
-        });
+        const { result, extracted, chunked } = await this._withFetchSlot(async () => {
+          const fetched = await this.fetcher.fetch(candidate.url, {
+            expectedType: candidate.format,
+            signal,
+            skipSemaphore: true
+          });
+          throwIfAborted(signal);
+          this.assertHeavyAllowed?.();
+          const parsed = await this._extract(fetched.buffer, fetched.variant, candidate.url);
+          throwIfAborted(signal);
+          return {
+            result: fetched,
+            extracted: parsed,
+            chunked: sectionChunker(parsed)
+          };
+        }, signal);
 
         if (this.cache && this.cache.enabled) {
           try {
@@ -84,8 +127,6 @@ export class PaperContentKernel {
           }
         }
 
-        const extracted = await this._extract(result.buffer, result.variant, candidate.url);
-
         if (this.cache && this.cache.enabled) {
           try {
             await this.cache.storeText(paperKey, extracted.fullText || extracted.text || '', {
@@ -98,8 +139,6 @@ export class PaperContentKernel {
           }
         }
 
-        const chunked = sectionChunker(extracted);
-
         if (this.cache && this.cache.enabled) {
           try {
             await this.cache.storeSections(paperKey, chunked.sections, { pinned: false });
@@ -107,12 +146,6 @@ export class PaperContentKernel {
           } catch (cacheErr) {
             console.warn(`[content-kernel] cache sections/chunks failed: ${cacheErr.message}`);
           }
-        }
-
-        if (this.cleanup) {
-          try {
-            await this.cleanup.cleanup(true);
-          } catch {}
         }
 
         return {
@@ -131,6 +164,10 @@ export class PaperContentKernel {
           chunks: chunked.chunks
         };
       } catch (err) {
+        // Congestion/abort is a property of the whole request, not of this
+        // candidate URL. Trying every remaining candidate after the shared
+        // fetch queue or memory guard says stop would only multiply the load.
+        if (['ABORTED', 'FETCH_QUEUE_FULL', 'MEMORY_PRESSURE', 'SHUTTING_DOWN'].includes(err?.code)) throw err;
         lastError = err;
         console.warn(`[content-kernel] failed to fetch ${candidate.url}: ${err.message}`);
       }
@@ -147,6 +184,7 @@ export class PaperContentKernel {
   }
 
   async getSections(args = {}) {
+    throwIfAborted(args.signal || null);
     const paperKey = String(args.paper_key || '').trim();
     if (!paperKey) {
       const identifier = String(args.identifier || '').trim();

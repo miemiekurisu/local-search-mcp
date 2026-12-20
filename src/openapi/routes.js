@@ -1,4 +1,6 @@
 import { buildOpenApiSpec } from './schema.js';
+import { classifyToolError } from '../common/httpErrors.js';
+import { safeReleaseSearchResources } from '../common/searchCleanup.js';
 
 function redactBrowserSession(obj) {
   if (!obj || typeof obj !== 'object') return obj;
@@ -58,7 +60,9 @@ export function openApiRoute(fn, { cancellable = false } = {}) {
       // The caller is gone; the rejection is our own cancellation and there is
       // nobody left to read a body. Everything else must still be reported.
       if (clientGone || res.writableEnded || res.headersSent) return;
-      const statusCode = err.statusCode || 500;
+      const classified = classifyToolError(err);
+      if (classified.transient) res.set('Retry-After', '5');
+      const statusCode = err.statusCode || classified.status;
       res.status(statusCode).json(normalizeToolError(err));
     } finally {
       if (onClose) res.removeListener('close', onClose);
@@ -66,16 +70,23 @@ export function openApiRoute(fn, { cancellable = false } = {}) {
   };
 }
 
-export function registerOpenApiRoutes(app, kernel) {
+export function registerOpenApiRoutes(app, kernel, browserPool = kernel?.browserPool) {
   app.get('/openapi.json', (req, res) => {
     const baseUrl = `${req.protocol}://${req.get('host')}`;
     res.json(buildOpenApiSpec(baseUrl));
   });
 
-  app.post('/tools/search_web', openApiRoute(args => kernel.searchWeb(args), { cancellable: true }));
+  const withSearchCleanup = (fn) => async (args) => {
+    try {
+      return await fn(args);
+    } finally {
+      await safeReleaseSearchResources(browserPool, kernel?.engines, args?.engines);
+    }
+  };
+  app.post('/tools/search_web', openApiRoute(withSearchCleanup(args => kernel.searchWeb(args)), { cancellable: true }));
   app.post('/tools/fetch_page', openApiRoute(args => kernel.fetchPage(args), { cancellable: true }));
-  app.post('/tools/search_and_fetch', openApiRoute(args => kernel.searchAndFetch(args), { cancellable: true }));
-  app.post('/tools/research_problem', openApiRoute(args => kernel.researchProblem(args), { cancellable: true }));
+  app.post('/tools/search_and_fetch', openApiRoute(withSearchCleanup(args => kernel.searchAndFetch(args)), { cancellable: true }));
+  app.post('/tools/research_problem', openApiRoute(withSearchCleanup(args => kernel.researchProblem(args)), { cancellable: true }));
   app.post('/tools/engine_status', openApiRoute(async () => kernel.engineStatus()));
   app.post('/tools/get_time', openApiRoute(async (args) => {
     const { getCurrentTime } = await import('../tools/time.js');

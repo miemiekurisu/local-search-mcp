@@ -108,6 +108,58 @@ test('mcp tools/call dispatches every kernel tool over POST /mcp', async () => {
   }
 });
 
+test('POST /mcp exposes and dispatches the same paper tools as /mcp-stream', async () => {
+  const { stub } = makeKernel();
+  const paperDeps = {
+    paperKernel: {
+      searchPapers: async (args) => ({ query: args.query, has_signal: args.signal instanceof AbortSignal })
+    },
+    paperCacheStore: {
+      stats: () => ({ items: 3, bytes: 1024 })
+    }
+  };
+  const { app } = createApp(stub, {}, paperDeps);
+  const server = await start(app);
+  try {
+    const base = `http://127.0.0.1:${server.address().port}/mcp`;
+    const list = await (await fetch(base, {
+      method: 'POST',
+      headers: hdrs(),
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' })
+    })).json();
+    const names = list.result.tools.map(tool => tool.name);
+    assert.ok(names.includes('search_papers'), 'paper tools must be listed on /mcp');
+    assert.ok(names.includes('paper_cache_stats'));
+    const searchTool = list.result.tools.find(tool => tool.name === 'search_papers');
+    assert.equal(searchTool.inputSchema.type, 'object');
+    assert.ok(searchTool.inputSchema.properties.query, 'generated JSON schema keeps the query field');
+
+    const call = await (await fetch(base, {
+      method: 'POST',
+      headers: hdrs(),
+      body: JSON.stringify({
+        jsonrpc: '2.0', id: 2, method: 'tools/call',
+        params: { name: 'search_papers', arguments: { query: 'attention' } }
+      })
+    })).json();
+    const payload = JSON.parse(call.result.content[0].text);
+    assert.equal(payload.query, 'attention');
+    assert.equal(payload.has_signal, true, 'legacy dispatcher must propagate cancellation');
+
+    const bad = await (await fetch(base, {
+      method: 'POST',
+      headers: hdrs(),
+      body: JSON.stringify({
+        jsonrpc: '2.0', id: 3, method: 'tools/call',
+        params: { name: 'search_papers', arguments: {} }
+      })
+    })).json();
+    assert.equal(bad.error.code, -32602, 'Zod validation must reject a missing query');
+  } finally {
+    await close(server);
+  }
+});
+
 test('mcp-stream session eviction via sweep and DELETE close', async () => {
   const { stub } = makeKernel();
   const { app } = createApp(stub, {});
@@ -134,7 +186,7 @@ test('mcp-stream session eviction via sweep and DELETE close', async () => {
     }
 
     const after = await fetch(base, { method: 'POST', headers: { ...hdrs(), 'mcp-session-id': sid }, body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'ping' }) });
-    assert.equal(after.status, 400, 'evicted session rejected');
+    assert.equal(after.status, 404, 'evicted session rejected');
 
     const noSession = await fetch(base, { method: 'POST', headers: hdrs(), body: JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'ping' }) });
     assert.equal(noSession.status, 400);
@@ -147,7 +199,7 @@ test('mcp-stream session eviction via sweep and DELETE close', async () => {
     await del.text();
     await sleep(150);
     const afterDel = await fetch(base, { method: 'POST', headers: { ...hdrs(), 'mcp-session-id': sid3 }, body: JSON.stringify({ jsonrpc: '2.0', id: 4, method: 'ping' }) });
-    assert.equal(afterDel.status, 400);
+    assert.equal(afterDel.status, 404);
   } finally {
     await close(server);
   }
@@ -196,7 +248,11 @@ test('sse transport lifecycle: connect, messages post, 404, cleanup, eviction', 
 
     // eviction: fill map to capacity then open one more
     for (let i = 0; i < 510; i++) {
-      sseTransports.set(`fake-${i}`, { transport: { close: async () => {} }, server: { close: async () => {} }, createdAt: Date.now() });
+      sseTransports.set(`fake-${i}`, {
+        transport: { close: async () => {} },
+        server: { close: async () => {} },
+        createdAt: Date.now() - 60000
+      });
     }
     const ac2 = new AbortController();
     const sse2 = await fetch(`${base}/sse`, { signal: ac2.signal, headers: { accept: 'text/event-stream' } });

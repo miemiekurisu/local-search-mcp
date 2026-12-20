@@ -91,7 +91,7 @@ This project grew out of that workflow.
 
 ### Browser-backed sources
 
-For sources that cannot be reached reliably through simple HTTP requests, `local-search-mcp` can use a persistent Chromium browser. Depending on configuration, browser sessions are used for **DuckDuckGo**, **Bing**, **Google**, **ChatGPT Web** and **DeepSeek Web**.
+For sources that cannot be reached reliably through simple HTTP requests, `local-search-mcp` can use a persistent Chromium browser. Depending on configuration, browser sessions are used for **DuckDuckGo**, **Bing**, **Google**, **ChatGPT Web**, **DeepSeek Web** and the optional **Duck.ai** assistant.
 
 Some providers require the user to log in manually through the optional noVNC interface. Login state can then be persisted locally.
 
@@ -101,6 +101,7 @@ Some providers require the user to log in manually through the optional noVNC in
 
 - **ChatGPT Web** — browser-backed, requires login via noVNC.
 - **DeepSeek Web** — browser-backed, requires a `chat.deepseek.com` login. Retrieves the generated answer (subject to `DEEPSEEK_MAX_SNIPPET`) and, when available, the reasoning text exposed by the DeepSeek web UI. An optional multi-step verification workflow (DeepSeek → Google AI → DeepSeek synthesis) can be enabled.
+- **Duck.ai** — optional, anonymous browser-backed engine. It is not in the default engine list, runs one shared conversation at a time, and can be rejected by DuckDuckGo depending on the exit IP. Enable it explicitly with `engines: ["duckai"]`; concurrent callers beyond `DUCKAI_MAX_QUEUED` receive `DUCKAI_BUSY`.
 
 ### Additional tools
 
@@ -152,6 +153,30 @@ The server exposes three MCP transports:
 
 > **For most MCP clients, start with `http://localhost:8765/mcp-stream`.**
 
+### One HTTP server, many clients
+
+Run a single HTTP service and point every agent at it. Starting `src/mcp_server.js`
+(or the stdio entry point) once per client creates one SearchKernel, one Chromium page
+pool, one request cache and one memory guard per process; those limits are then only
+per-process, and N clients multiply Chromium and RAM usage. Clients that only speak
+stdio (for example Claude Desktop) can keep the stdio contract through the
+dependency-free bridge:
+
+```json
+{
+  "mcpServers": {
+    "local-search": {
+      "command": "node",
+      "args": ["<repo>/scripts/stdio_proxy.js"],
+      "env": { "LOCAL_SEARCH_MCP_URL": "http://<server-ip>:8765/mcp-stream" }
+    }
+  }
+}
+```
+
+The bridge re-initializes and retries once if an idle session was reclaimed by the
+server, so a long-idle client is not left permanently broken.
+
 ### Generic MCP client
 
 Add a server with URL `http://<server-ip>:8765/mcp-stream`.
@@ -201,67 +226,47 @@ to 240–300 and consider `MAX_CONCURRENT_PAGES=1`.
 
 | Engine        | Type     | Login        | Notes                              |
 | ------------- | -------- | ------------ | ---------------------------------- |
-| `duckduckgo`  | Browser  | no           | Default, no key, endpoint ladder   |
+| `duckduckgo`  | Browser  | no           | Default; homepage form first, static ladder fallback |
 | `wikipedia`   | HTTP     | no           | Default, no key, no browser        |
 | `bing`        | Browser  | no           | Browser-rendered, public search    |
 | `google`      | Browser  | no           | Browser-rendered, public search    |
 | `chatgpt`     | Browser  | yes          | Requires login via noVNC           |
 | `deepseek`    | Browser  | yes          | Requires `chat.deepseek.com` login |
+| `duckai`      | Browser  | no           | Optional; one shared Duck.ai turn at a time; exit-IP sensitive |
 
 The core workflow (`duckduckgo`, `wikipedia`) needs no API key and no login. `duckduckgo`
 does drive the shared Chromium: plain HTTP against DuckDuckGo gets soft-blocked. Optional
 API-key fallbacks (Brave, Tavily, Exa, Google Custom Search) can be configured; they are
 used only when a page-based engine fails.
 
-### DuckDuckGo endpoint ladder
+### DuckDuckGo modes
 
-`duckduckgo` walks three DuckDuckGo endpoints inside one page slot until one answers:
+`DUCKDUCKGO_MODE` selects how the browser reaches DuckDuckGo:
 
-| Order | Endpoint | Measured here (Chromium) | Why it sits here |
-| ----- | -------- | ------------------------ | ---------------- |
-| 1 | `lite.duckduckgo.com/lite/` | 200, ~23 KB / 10 results | The smallest, fully static SERP. On a shared/datacenter egress it is currently the endpoint that keeps answering while the main site returns the anomaly challenge, so reliability wins over the `robots.txt` preference. |
-| 2 | `html.duckduckgo.com/html/` | 200, ~32 KB / 10 results; plain HTTP was a 202 challenge 3/3 times | Static and cheap, but `Disallow`ed and Bing-backed - the `ddgs` project labels that engine `provider="bing"` - so it mostly duplicates `bing`. Useful as the middle fallback. |
-| 3 | `duckduckgo.com/?q=` | 200, ~170–580 KB rendered, direct links; plain HTTP gets a ~25 KB shell with no results | The SERP its `robots.txt` sanctions (`Disallow: /lite`, `Disallow: /html`, then `Allow: /?*`), but it is client-rendered, the heaviest hop, and the one most often challenged from a shared IP. Kept as the last resort. |
+| Mode | Behaviour |
+| ---- | --------- |
+| `auto` (default) | Open `https://duckduckgo.com/`, enter the query in the real homepage form, and parse the rendered SERP. If that page is challenged, empty, or cannot be driven, fall back to the static endpoints in `DUCKDUCKGO_ENDPOINTS`. |
+| `browser` | Homepage form first; after a failure only try the direct `main` SERP. |
+| `http` | Skip the homepage and use the static endpoint ladder only. This preserves the old behaviour for diagnostics and tests. |
 
-A soft block answers **HTTP 200 or 202** with an `anomaly-modal` challenge page, so status
-*and* body are classified together. Otherwise the challenge parses to zero results and the
-client is told `SERP_PARSE_FAILED`, which reads like broken selectors rather than a rate
-limit that clears on its own.
+The homepage flow intentionally matches the Google engine: navigate to the home page,
+locate and click the input, type the query, submit it, then parse the result page. It does
+not call an undocumented search API. `DUCKDUCKGO_ENDPOINTS` accepts only `lite`, `html`,
+and `main`; the application default is `lite,html,main`, while Compose uses the cheaper
+`lite,html` fallback because the homepage already exercised the main site.
 
-The default order is `lite,html,main`: a 3.5 s static page beats a 9 s render-and-hold on a
-one-slot board, and it avoids walking every query into the endpoint that is currently being
-challenged. `DUCKDUCKGO_ENDPOINTS` overrides the order. When an endpoint returns a challenge
-page, it is demoted behind healthy endpoints for `DUCKDUCKGO_BLOCK_COOLDOWN_MS` (default
-10 minutes); it remains available as the last resort, and a successful parse clears its
-cooldown immediately.
+Challenge responses are detected from status, URL, and body together. In particular, the
+current homepage can redirect to `/static-pages/home-error/418.html`. A shared or datacenter
+egress may still be challenged even when the same page works from a human noVNC session with
+its own cookies/profile. That is an upstream IP/fingerprint decision, not a selector bug;
+switch the engine proxy profile, wait for the cooldown, or use another engine. The service
+does not attempt CAPTCHA or bot-detection bypass.
 
-All three hosts belong to DuckDuckGo - there is no third-party mirror in this design, and
-`DUCKDUCKGO_ENDPOINTS` accepts only the ids `main`/`html`/`lite` and drops anything else.
-The numbers above are Chromium's: over the same egress, plain HTTP is answered with a 202
-challenge by both no-JS endpoints and with a result-less JS shell by the main SERP, which is
-why this engine has no raw-HTTP path at all.
-
-A missing egress is a different failure and must not be read as a rate limit. Without a
-working proxy the container cannot even complete a TLS handshake with these three hosts (TCP
-connect to 443 times out; the in-container resolver returns addresses that are not
-DuckDuckGo's), so every endpoint reports a navigation error instead of `ENGINE_BLOCKED`.
-Check `LAN_PROXY_SERVER` and `VISIBLE_BROWSER_PROXY_SERVER` before blaming DuckDuckGo.
-
-Two rules keep a single hop from deciding the whole search:
-
-* **A hop cannot spend the entire budget.** Each attempt gets at most the remaining budget
-  divided by the hops still untried (never under `4 s`; the last hop takes everything left).
-  Measured on a single-core board: the main SERP needed 51 s of a 20 s deadline, so with the
-  whole budget on the first hop `/html` (6 s) and `/lite` (9 s) were never navigated and the
-  caller got a bare `Engine timed out after 20000ms`. A *challenged* hop still costs almost
-  nothing - a challenge page answers in well under a second and the ladder moves on.
-* **The cheapest reliable hop runs first** (`lite,html,main`). The sanctioned main SERP is
-  client-rendered and can need more than the whole search budget on a small board; it remains
-  a fallback, not the first request every search pays for.
-
-When the engine-level deadline wins anyway, `failures[].details.retry_hint` points at the
-`[ddg]` phase trace in the server log - that trace is the only thing which separates a slow
-SERP from a page the pool held open after the results were parsed.
+Each static attempt is bounded by the remaining engine budget, and challenged endpoints are
+demoted for `DUCKDUCKGO_BLOCK_COOLDOWN_MS`. If the final engine deadline wins,
+`failures[].details.retry_hint` and the `[ddg]` phase log distinguish a slow navigation from
+a page held open after parsing. A missing egress is reported as a navigation error, not as
+`ENGINE_BLOCKED`; check `LAN_PROXY_SERVER` and `VISIBLE_BROWSER_PROXY_SERVER` first.
 
 ---
 
@@ -357,15 +362,23 @@ extra requests queue for a slot. The knobs below decide what queueing means, so 
 stuck engine can no longer hold the only slot of a small machine hostage — the old
 failure mode was a `page queue full after 60000ms` wall that only a restart cleared.
 
+No Redis or other queue daemon is required. The request cache is a bounded in-process
+LRU + TTL with single-flight coalescing; page/engine waiters are bounded in-process
+fifos. Redis would add a second resident process, serialization, and another failure
+point, but still could not coordinate the actual bottleneck: Chromium page slots and the
+single logged-in session tab. Multiple MCP clients should connect to one service process
+(`/mcp-stream` or `scripts/stdio_proxy.js`) so these limits are shared.
+
 | Client sees                                   | Code             | Meaning / next step                                                                                   |
 | --------------------------------------------- | ---------------- | ----------------------------------------------------------------------------------------------------- |
 | `page queue full after 60000ms`               | `PAGE_BUSY`      | Waited `PAGE_QUEUE_TIMEOUT_MS` for a slot. Retry later, or raise `MAX_CONCURRENT_PAGES` / the timeout. |
 | `no page slot free within the remaining Nms budget` | `PAGE_BUSY` | The caller's own budget (engine deadline / tool timeout) is shorter than any useful queue wait, so it failed before joining the queue. |
 | `page queue is full (N waiting for M slots)`  | `PAGE_QUEUE_FULL`| The wait queue (`MAX_PAGE_QUEUE_WAITERS`) is saturated; fails fast instead of parking more requests.    |
 | `DuckDuckGo throttle queue is full`           | `DDG_THROTTLED`  | More than `DUCKDUCKGO_MAX_QUEUED` clients waiting behind the 2 s DuckDuckGo spacing.                   |
-| `DuckDuckGo blocked in Chromium (… HTTP 202 …)` | `ENGINE_BLOCKED` | Every hop of the [endpoint ladder](#duckduckgo-endpoint-ladder) hit a challenge page. It clears by itself: pin the engine to another `engine_proxies` profile, or drop it from `engines[]`. |
+| `DuckDuckGo blocked in Chromium (… HTTP 202 …)` | `ENGINE_BLOCKED` | The homepage and every static fallback in [DuckDuckGo modes](#duckduckgo-modes) hit a challenge page. Pin the engine to another `engine_proxies` profile, wait, or drop it from `engines[]`. |
 | `DuckDuckGo was not attempted: under 4000ms of budget left` | `ENGINE_TIMEOUT` | The remaining budget could not fit a navigation, so no slot was occupied for a doomed attempt. Raise `ENGINE_TIMEOUT_MS` / the tool timeout, or let another engine answer. |
 | `ChatGPT browser session is busy (N waiting)` | `CHATGPT_BUSY`   | One shared logged-in tab; more than `CHATGPT_MAX_QUEUED` clients queued.                                |
+| `Duck.ai queue is full or wait expired`       | `DUCKAI_BUSY`    | One shared Duck.ai conversation and a bounded wait queue. Retry after the current turn; tune `DUCKAI_MAX_QUEUED` / `DUCKAI_QUEUE_WAIT_MS` only if memory allows. |
 | `search cancelled before <engine>`            | `ABORTED`        | The client disconnected or the tool deadline fired; the page was released immediately.                  |
 
 What changed under load:
@@ -444,8 +457,8 @@ What changed under load:
   a ~50s teardown. The engine deadline then fired on a query whose results had been parsed
   seconds earlier (`ENGINE_TIMEOUT` on a working search) while the page slot stayed busy
   long enough for the next client to be told `PAGE_BUSY`.
-- DuckDuckGo walks an endpoint ladder inside one slot instead of trusting a single URL, and
-  it will not start a navigation that cannot finish inside the caller's remaining budget:
+- DuckDuckGo drives the real homepage form first and falls back to a bounded static ladder
+  inside one slot, and it will not start a navigation that cannot finish inside the caller's remaining budget:
   it reports `ENGINE_TIMEOUT` rather than holding the slot and then reporting a parse
   failure it did not cause. A slow or failed search logs one `[ddg]` line with per-phase
   timings (`DUCKDUCKGO_TRACE_SLOW_MS`, default 5000), and the same phases ride along in
@@ -453,6 +466,11 @@ What changed under load:
 - Session contexts are evicted LRU and never from under a running task, so
   `MAX_SESSION_CONTEXTS=1` is safe with concurrent clients.
 - Idle `/mcp-stream` and `/sse` sessions are reclaimed after `SESSION_IDLE_TTL_MS`.
+  At capacity only sessions idle for at least `SESSION_EVICTION_MIN_IDLE_MS`
+  (default 30 s) are evicted; a freshly initialized client that has not opened its
+  GET stream yet is not treated as disconnected. When every session is mid-call a
+  new initialize gets an immediate 503 instead of killing running work, and
+  `/health` reports `capacity_eviction_min_idle_ms` with the other session counters.
 
 Inspect live saturation with `engine_status` → `page_pool`
 (`active_pages` / `max_pages` / `queued_pages` / `max_queued_pages` / `session_contexts`
@@ -495,7 +513,7 @@ Agent
   ▼
 local-search-mcp
   ├── HTTP sources (wikipedia)
-  ├── Chromium sources (duckduckgo, bing, google, chatgpt, deepseek)
+  ├── Chromium sources (duckduckgo, bing, google, chatgpt, deepseek, optional duckai)
   ├── page fetch (HTTP + browser fallback)
   └── multi-query research
 ```

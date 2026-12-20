@@ -28,6 +28,7 @@ function makeConfig(over = {}) {
     chunkDir: path.join(dir, 'chunks'),
     tmpDir: path.join(dir, 'tmp'),
     rawMaxBytes: over.rawMaxBytes ?? 100,
+    maxBytes: over.maxBytes ?? 1024 * 1024,
     rawTtlDays: 7,
     textTtlDays: 90,
     ...over
@@ -232,6 +233,50 @@ test('cleanup raw quota evicts oldest unpinned, respects pinned', async () => {
   assert.equal(real.total_removed >= 2, true);
   assert.deepEqual(store2.manifest.queryByVariant('raw/pdf').length, 0);
   store2.close();
+});
+
+test('cleanup total quota evicts oldest unpinned entries across variants', async () => {
+  const cfg = makeConfig({ rawMaxBytes: 10_000, maxBytes: 150 });
+  const store = new PaperCacheStore(cfg);
+  const a = await store.storeRaw('raw/pdf', 'http://u/a', Buffer.alloc(60, 1), { paper_key: 'pa' });
+  const b = await store.storeRaw('raw/html', 'http://u/b', Buffer.alloc(60, 2), { paper_key: 'pb' });
+  const text = await store.storeText('pc', 'x'.repeat(60));
+  store.manifest._data.items[a.id].last_access_at = '2020-01-01T00:00:00Z';
+  store.manifest._data.items[b.id].last_access_at = '2021-01-01T00:00:00Z';
+  store.manifest._data.items[text.id].last_access_at = '2022-01-01T00:00:00Z';
+
+  const dry = await new PaperCacheCleanup(store, cfg).cleanup(true);
+  const step = dry.steps.find(s => s.step === 'enforce_total_quota');
+  assert.equal(step.removed, 1);
+  assert.equal(step.bytes_freed, 60);
+  assert.equal(fs.existsSync(a.file_path), true, 'dry run keeps files');
+
+  const store2 = new PaperCacheStore(cfg);
+  const real = await new PaperCacheCleanup(store2, cfg).cleanup(false);
+  assert.equal(real.steps.find(s => s.step === 'enforce_total_quota').removed, 1);
+  assert.equal(fs.existsSync(a.file_path), false, 'oldest entry evicted');
+  assert.equal(fs.existsSync(b.file_path), true);
+  assert.equal(fs.existsSync(text.file_path), true);
+  assert.ok(store2.stats().total_bytes <= 150);
+  store2.close();
+});
+
+test('cleanup keeps a shared file alive while any manifest row still references it', async () => {
+  const cfg = makeConfig({ rawMaxBytes: 10_000, maxBytes: 10_000 });
+  const store = new PaperCacheStore(cfg);
+  const oldId = await store.storeSections('shared-key', [{ heading: 'old' }]);
+  const newId = await store.storeSections('shared-key', [{ heading: 'new' }]);
+  const oldSections = store.manifest.getItem(oldId);
+  const newSections = store.manifest.getItem(newId);
+  assert.equal(oldSections.file_path, newSections.file_path, 'same paper key reuses one file');
+
+  await store.cleanupItems([oldSections], false);
+  assert.equal(fs.existsSync(newSections.file_path), true);
+  assert.deepEqual((await store.readJson(newSections.id)).data, [{ heading: 'new' }]);
+
+  await store.cleanupItems([newSections], false);
+  assert.equal(fs.existsSync(newSections.file_path), false);
+  store.close();
 });
 
 test('cleanup expired entries removes files and manifest rows', async () => {

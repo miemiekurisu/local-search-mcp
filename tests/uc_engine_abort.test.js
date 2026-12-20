@@ -3,11 +3,15 @@
 // DuckDuckGo throttle queue must stay bounded and cancellable.
 process.env.ENGINE_TIMEOUT_MS = '120';
 process.env.DUCKDUCKGO_MAX_QUEUED = '1';
+process.env.DUCKDUCKGO_MODE = 'http';
+process.env.BRAVE_API_KEY = 'k-brave';
 
 import { test } from 'node:test';
 import assert from 'node:assert';
+import { undiciState } from './helpers/mocks.mjs';
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const st = undiciState();
 
 const { EngineRegistry } = await import('../src/engines/index.js');
 const { searchDuckDuckGo } = await import('../src/engines/duckduckgo_http.js');
@@ -107,6 +111,34 @@ test('a caller abort mid-search cancels the running engine and skips the rest', 
   assert.strictEqual(signals.length, 1, 'the next engine never started');
   assert.strictEqual(signals[0].aborted, true, 'the running engine got the cancel');
   assert.deepStrictEqual(res.failures.map((f) => f.code), ['ABORTED', 'ABORTED']);
+});
+
+test('an abandoned caller never triggers the paid fallback ladder', async () => {
+  const reg = makeRegistry();
+  reg.searchOne = async () => {
+    throw Object.assign(new Error('should not run'), { code: 'ENGINE_ERROR' });
+  };
+  const ac = new AbortController();
+  ac.abort('client gone');
+  const before = st.calls.length;
+  const res = await reg.searchMany('q', { engines: ['wikipedia'], limit: 3, signal: ac.signal });
+  assert.deepStrictEqual(res.failures.map((f) => f.code), ['ABORTED']);
+  assert.deepStrictEqual(res.fallback_attempted_for, [], 'no fallback was even attempted');
+  assert.strictEqual(st.calls.length, before, 'an aborted caller must not spend a fallback API request');
+});
+
+test('a caller abort during a failing engine skips the fallback ladder', async () => {
+  const reg = makeRegistry();
+  const ac = new AbortController();
+  reg.searchOne = async () => {
+    await sleep(20);
+    ac.abort('client hung up');
+    throw Object.assign(new Error('aborted'), { code: 'ABORTED' });
+  };
+  const before = st.calls.length;
+  const res = await reg.searchMany('q', { engines: ['wikipedia'], limit: 3, signal: ac.signal });
+  assert.deepStrictEqual(res.fallback_attempted_for, []);
+  assert.strictEqual(st.calls.length, before);
 });
 
 test('a non-AbortSignal opts.signal never reaches an engine', async () => {

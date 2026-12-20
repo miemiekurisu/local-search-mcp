@@ -131,8 +131,13 @@ test('a failure after an await still answers instead of hanging', async () => {
       method: 'tools/call',
       params: { name: 'search_web', arguments: { query: 'boom' } }
     }).settled;
-    assert.equal(mcp.status, 500);
-    assert.equal(JSON.parse(mcp.data).error.message, 'engine exploded');
+    // Tool execution failures are a successful JSON-RPC exchange carrying a
+    // CallToolResult with isError=true. HTTP 500 is reserved for transport or
+    // JSON-RPC protocol failures; changing that here would break MCP clients.
+    assert.equal(mcp.status, 200);
+    const mcpResult = JSON.parse(mcp.data).result;
+    assert.equal(mcpResult.isError, true);
+    assert.match(mcpResult.content[0].text, /engine exploded/);
   } finally {
     await serverClose(server);
   }

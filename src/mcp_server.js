@@ -3,10 +3,21 @@ import { createKernel } from './app.js';
 import { gracefulClose } from './lifecycle.js';
 import { createMcpServer } from './mcp/server.js';
 
-const { kernel, browserPool } = createKernel();
-const server = createMcpServer(kernel, browserPool);
+const { kernel, browserPool, paperKernel, paperContentKernel, paperCacheStore, paperCacheCleanup } = createKernel();
+const server = createMcpServer(kernel, browserPool, {
+  paperKernel,
+  paperContentKernel,
+  paperCacheStore,
+  paperCacheCleanup
+});
 
-const shutdown = () => gracefulClose({ browserPool, exit: () => process.exit(0) });
+const shutdown = () => gracefulClose({
+  kernel,
+  browserPool,
+  paperCacheStore,
+  paperCacheCleanup,
+  exit: () => process.exit(0)
+});
 process.on('unhandledRejection', (reason) => {
   console.error('[mcp-server] Unhandled rejection:', reason instanceof Error ? reason.stack : reason);
 });

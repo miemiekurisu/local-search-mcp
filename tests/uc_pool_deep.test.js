@@ -112,6 +112,25 @@ test('connectToExistingChrome retries dead browser and succeeds', async () => {
   assert.ok(pool.connectedBrowser);
 });
 
+test('cold CDP connection is single-flight across concurrent getBrowser calls', async () => {
+  const pstate = kvAppState();
+  undici.responses = [jsonResponse({ webSocketDebuggerUrl: 'ws://single-flight' })];
+  const browser = makeBrowser();
+  let connects = 0;
+  pstate.cdpImpl = async () => {
+    connects += 1;
+    await sleep(50);
+    return browser;
+  };
+  const pool = new PlaywrightPool({});
+  const callsBefore = undici.calls.length;
+  const results = await Promise.all(Array.from({ length: 5 }, () => pool.getBrowser()));
+  assert.equal(connects, 1, 'only one CDP connect should be attempted');
+  assert.equal(undici.calls.length - callsBefore, 1, 'only one /json/version probe');
+  assert.ok(results.every(result => result === browser));
+  assert.equal(pool.connectedBrowser, browser);
+});
+
 test('disconnected event resets the pool and reconnects on next getBrowser', async () => {
   const pstate = kvAppState();
   const b1 = makeBrowser();

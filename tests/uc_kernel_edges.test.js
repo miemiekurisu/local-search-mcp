@@ -112,6 +112,74 @@ test('searchWeb only sends fetch_top_k results to the browser', async () => {
   }
 });
 
+test('plain search_web fetches no pages unless fetch_top_k is explicit', async () => {
+  const originalSearchMany = kernel.engines.searchMany;
+  const originalFetchPage = kernel.fetchPage;
+  const results = Array.from({ length: 3 }, (_, index) => ({
+    title: `Result ${index + 1}`,
+    url: `https://plain-${index + 1}.example.com/page`,
+    snippet: `snippet ${index + 1}`,
+    engine: 'wikipedia',
+    rank: index + 1
+  }));
+  let fetchCalls = 0;
+  kernel.engines.searchMany = async () => ({
+    results,
+    failures: [],
+    engines_tried: ['wikipedia'],
+    fallback: null,
+    fallback_attempted_for: [],
+    fallback_skipped: []
+  });
+  kernel.fetchPage = async () => {
+    fetchCalls += 1;
+    return { status: 'success', fetch_mode: 'http', text_preview: 'body', artifact_ref: 'artifact://pages/test' };
+  };
+  try {
+    const out = await kernel.searchWeb({ query: 'plain search', engines: ['wikipedia'] });
+    assert.equal(fetchCalls, 0, 'the low-resource default must not spin up page fetches');
+    assert.equal(out.fetched_count, 0);
+    assert.equal(out.results.length, 3);
+    assert.equal(out.fetch_failures.length, 0);
+  } finally {
+    kernel.engines.searchMany = originalSearchMany;
+    kernel.fetchPage = originalFetchPage;
+  }
+});
+
+test('search_and_fetch keeps its explicit three-page default', async () => {
+  const originalSearchMany = kernel.engines.searchMany;
+  const originalFetchPage = kernel.fetchPage;
+  const results = Array.from({ length: 5 }, (_, index) => ({
+    title: `Result ${index + 1}`,
+    url: `https://bundle-${index + 1}.example.com/page`,
+    snippet: `snippet ${index + 1}`,
+    engine: 'wikipedia',
+    rank: index + 1
+  }));
+  let fetchCalls = 0;
+  kernel.engines.searchMany = async () => ({
+    results,
+    failures: [],
+    engines_tried: ['wikipedia'],
+    fallback: null,
+    fallback_attempted_for: [],
+    fallback_skipped: []
+  });
+  kernel.fetchPage = async ({ url }) => {
+    fetchCalls += 1;
+    return { status: 'success', fetch_mode: 'http', text_preview: `body for ${url}`, artifact_ref: 'artifact://pages/test' };
+  };
+  try {
+    const out = await kernel.searchAndFetch({ query: 'bundle default', engines: ['wikipedia'] });
+    assert.equal(fetchCalls, 3, 'search_and_fetch still fetches the top three by default');
+    assert.equal(out.pages_fetched, 3);
+  } finally {
+    kernel.engines.searchMany = originalSearchMany;
+    kernel.fetchPage = originalFetchPage;
+  }
+});
+
 test('searchWeb pre-fetch deadline produces FETCH_TIMEOUT rows', async () => {
   st.responses = [makeResp(wikiFeed([{ title: 'Rust lang', snippet: 'systems' }]))];
   const realNow = Date.now.bind(Date);

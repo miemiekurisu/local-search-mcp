@@ -1,3 +1,4 @@
+process.env.LOW_POWER_DEVICE = 'false';
 process.env.USE_EXISTING_CHROME = 'true';
 process.env.CDP_URL = 'http://127.0.0.1:19222';
 process.env.EXISTING_CHROME_CONNECT_TIMEOUT_MS = '5000';

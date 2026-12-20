@@ -68,8 +68,9 @@ th { background: #f6f8fa; }
 </ul>
 </div>
 
-<h3>方式 B：本地命令（stdio 模式 — 无需 Docker）</h3>
+<h3>方式 B：本地命令（stdio 模式 — 无需 Docker，仅建议单客户端）</h3>
 <p>OpenCode 直接启动 Node.js 进程。需要项目依赖已安装（<code>npm install</code>）。</p>
+<p><strong>多客户端/多 Agent 请勿直接多开本进程：</strong>每个 <code>src/mcp_server.js</code> 都会各自持有一份浏览器池、页面队列与缓存，并发限制无法跨进程共享，这正是低内存机器上队列卡死与内存上涨的根因。请改用方式 A（<code>/mcp-stream</code>）或下面的 <code>scripts/stdio_proxy.js</code> 桥接。</p>
 
 <pre><code>{
   "$schema": "https://opencode.ai/config.json",
@@ -84,7 +85,7 @@ th { background: #f6f8fa; }
 }</code></pre>
 
 <div class="warn">
-<strong>限制：</strong>stdio 模式下的 <code>mcp_server.js</code> 仅暴露核心工具（<code>search_web</code>、<code>fetch_page</code>、<code>search_and_fetch</code>、<code>research_problem</code>、<code>get_artifact</code>、<code>engine_status</code>）。论文工具（<code>search_papers</code>、<code>research_deep</code> 等）和缓存工具在 stdio 模式下<strong>不可用</strong>。如需完整功能，请使用 Docker + 远程连接（方式 A）。
+<strong>注意：</strong>stdio 与 HTTP 使用同一套 <code>createKernel()</code> 装配。设置 <code>ENABLE_PAPER_TOOLS=true</code> 且论文依赖可用时，stdio 也会注册 <code>search_papers</code>、<code>research_papers</code> 和内容提取工具；<code>PAPER_CACHE_ENABLED=true</code>（默认）时缓存工具同样可用。但每个 stdio 客户端都会启动一个独立的 Node 进程，各自持有浏览器池、页面队列和缓存，<strong>并发限制不会跨客户端共享</strong>。多个 MCP 客户端同时使用时，应统一连接方式 A 的 <code>/mcp-stream</code>，或用 <code>scripts/stdio_proxy.js</code> 把 stdio 桥接到同一个 HTTP 服务。
 </div>
 
 <h2>可用工具</h2>
@@ -94,7 +95,7 @@ th { background: #f6f8fa; }
 <tr><th>工具名称</th><th>说明</th><th>需要 ENABLE_PAPER_TOOLS</th></tr>
 </thead>
 <tbody>
-<tr><td><code>search_web</code></td><td>通用网页搜索（Tavily / Google / Bing）</td><td>否</td></tr>
+<tr><td><code>search_web</code></td><td>通用网页搜索（默认 DuckDuckGo + Wikipedia；可显式加入 Google/Bing/ChatGPT/DeepSeek/Duck.ai。Google/Bing 为公开页面，可能需 noVNC 处理 CAPTCHA；ChatGPT/DeepSeek 需已登录会话）</td><td>否</td></tr>
 <tr><td><code>fetch_page</code></td><td>抓取网页内容（Playwright 浏览器）</td><td>否</td></tr>
 <tr><td><code>search_and_fetch</code></td><td>搜索 + 自动抓取</td><td>否</td></tr>
 <tr><td><code>research_problem</code></td><td>研究问题（多轮搜索 + 分析）</td><td>否</td></tr>
@@ -105,7 +106,6 @@ th { background: #f6f8fa; }
 <tr><td><code>expand_paper_citations</code></td><td>论文引用展开</td><td>是</td></tr>
 <tr><td><code>find_open_access</code></td><td>OA 版本查找</td><td>是</td></tr>
 <tr><td><code>research_papers</code></td><td>多轮论文研究</td><td>是</td></tr>
-<tr><td><code>research_deep</code></td><td>深度研究（含全文本获取能力）</td><td>是</td></tr>
 <tr><td><code>locate_paper_content</code></td><td>定位论文全文本 URL</td><td>是</td></tr>
 <tr><td><code>fetch_paper_content</code></td><td>获取并提取论文全文本段落</td><td>是</td></tr>
 <tr><td><code>get_paper_sections</code></td><td>按 paper_key 读取缓存的章节</td><td>是</td></tr>
@@ -134,8 +134,20 @@ th { background: #f6f8fa; }
 <tr><td><code>BROWSER_PROXY_SERVER</code></td><td>—</td><td>浏览器代理（headless 模式）</td></tr>
 <tr><td><code>VISIBLE_BROWSER_PROXY_SERVER</code></td><td>—</td><td>浏览器代理（可见模式）</td></tr>
 <tr><td><code>LAN_PROXY_SERVER</code></td><td>—</td><td>LAN 代理</td></tr>
+<tr><td><code>DUCKDUCKGO_MODE</code></td><td><code>auto</code></td><td><code>auto</code> 首页表单优先并回退静态阶梯；<code>browser</code> 只走浏览器 SERP；<code>http</code> 只走静态阶梯</td></tr>
+<tr><td><code>DUCKDUCKGO_MAX_QUEUED</code></td><td>低资源 <code>2</code>，否则 <code>8</code></td><td>DuckDuckGo 限速等待队列上限，超出返回 <code>DDG_THROTTLED</code></td></tr>
+<tr><td><code>DUCKAI_MAX_QUEUED</code></td><td><code>1</code></td><td>Duck.ai 单会话等待队列上限，超出返回 <code>DUCKAI_BUSY</code></td></tr>
+<tr><td><code>DUCKAI_QUEUE_WAIT_MS</code></td><td><code>30000</code></td><td>Duck.ai 排队等待上限</td></tr>
+<tr><td><code>DUCKAI_TIMEOUT_MS</code></td><td><code>120000</code></td><td>Duck.ai 单次回答轮询上限</td></tr>
 </tbody>
 </table>
+
+<div class="note">
+<strong>队列与缓存：</strong>本项目不需要 Redis/Valkey。请求缓存是有界的进程内 LRU + TTL，
+相同请求会 single-flight 合并；页面与 Duck.ai 队列也是有界进程内 FIFO。多个 MCP 客户端
+必须连接同一个服务进程（<code>/mcp-stream</code> 或 <code>scripts/stdio_proxy.js</code>），
+否则每个进程都会各自持有一份浏览器池和队列，限制无法共享。
+</div>
 
 <h2>验证配置</h2>
 
@@ -160,10 +172,10 @@ th { background: #f6f8fa; }
 <tr><th>功能</th><th>路径</th><th>说明</th></tr>
 </thead>
 <tbody>
-<tr><td>论文缓存</td><td><code>/app/data/paper-cache/</code></td><td>manifest.json + raw/ + sections/ 子目录</td></tr>
+<tr><td>论文缓存</td><td><code>/data/cache/papers/</code></td><td><code>manifest.sqlite</code> + raw/ + text/ + sections/ + chunks/ + tmp/（可用 <code>PAPER_CACHE_DIR</code> 等覆盖）</td></tr>
 <tr><td>论文内容提取</td><td><code>/app/src/papers/content/</code></td><td>contentTypeDetector, documentFetcher, paperContentLocator, paperContentKernel, sectionChunker + extractors/</td></tr>
-<tr><td>artifact 存储</td><td><code>/app/data/artifacts/</code></td><td>JSON artifact 文件</td></tr>
-<tr><td>浏览器状态</td><td><code>/app/data/browser-state/</code></td><td>Playwright 会话状态</td></tr>
+<tr><td>artifact 存储</td><td><code>/data/artifacts/</code></td><td>JSON artifact 文件（<code>ARTIFACT_DIR</code>）</td></tr>
+<tr><td>浏览器状态</td><td><code>/data/browser-state/</code></td><td>Playwright 会话状态（<code>BROWSER_STATE_DIR</code>）</td></tr>
 </tbody>
 </table>
 
@@ -184,9 +196,9 @@ th { background: #f6f8fa; }
   <li>检查容器日志：<code>docker compose logs</code> 应看到 "Paper sources requiring config" 相关提示</li>
 </ul>
 
-<h3>research_deep 超时</h3>
+<h3>research_papers 超时</h3>
 <ul>
-  <li>OpenCode 默认 MCP 超时为 30 秒。对于深度研究，建议增加到 120 秒以上：<code>"timeout": 180000</code></li>
+  <li>OpenCode 默认 MCP 超时为 30 秒。多查询论文研究建议增加到 120 秒以上：<code>"timeout": 180000</code>，低资源设备可把 <code>budget.max_queries</code> 降到 1-3</li>
   <li>确保配置了论文 API 密钥；缺失密钥会导致论文源不可用，研究无法进行</li>
 </ul>
 

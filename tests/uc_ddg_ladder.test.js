@@ -2,6 +2,10 @@
 // the static endpoints stay cheap while somebody else holds the page slot, and a block
 // has to stay distinguishable from a parse failure and from plain congestion.
 process.env.DUCKDUCKGO_MIN_INTERVAL_MS = '0';
+// These cases exercise the static endpoint ladder itself; the production default
+// now tries the homepage form first. Keep this file deterministic by pinning the
+// compatibility mode before importing the engine module.
+process.env.DUCKDUCKGO_MODE = 'http';
 // Most tests assert the raw ladder order; the cooldown is exercised explicitly at the
 // end (module state survives within this file).
 process.env.DUCKDUCKGO_BLOCK_COOLDOWN_MS = '0';

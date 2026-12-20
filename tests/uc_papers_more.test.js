@@ -136,11 +136,11 @@ test('cleanupItems records fetch failures and skips them from removed list', asy
   const store = new PaperCacheStore(cfg);
   const entry = await store.storeText('k-err', 'text body');
   const manifest = store.manifest;
-  const origDelete = manifest.deleteEntry.bind(manifest);
-  manifest.deleteEntry = async () => { throw new Error('delete exploded'); };
+  const origDelete = manifest.deleteEntries.bind(manifest);
+  manifest.deleteEntries = async () => { throw new Error('delete exploded'); };
   const out = await store.cleanupItems([{ id: entry.id, file_path: entry.file_path, variant: entry.variant }], false);
   assert.deepEqual(out, [], 'failed removal not listed');
-  manifest.deleteEntry = origDelete;
+  manifest.deleteEntries = origDelete;
 });
 
 test('paper key normalize passthrough branches', () => {
@@ -167,22 +167,22 @@ test('paper cache cleanup tmp error paths and step flatten', async () => {
   const res = await cleanup.cleanup(true);
   assert.equal(res.steps.find(s => s.step === 'cleanup_tmp').removed, 0);
 
-  // per-file stat error -> inner catch; statSync patched to throw
+  // per-file stat error -> inner catch; promises.lstat patched to throw
   fs.rmSync(cfg.tmpDir, { recursive: true, force: true });
   fs.mkdirSync(cfg.tmpDir, { recursive: true });
   fs.writeFileSync(path.join(cfg.tmpDir, 'ancient.tmp'), 'old');
   const past = new Date(Date.now() - 3 * 86400000);
   fs.utimesSync(path.join(cfg.tmpDir, 'ancient.tmp'), past, past);
-  const realStat = fs.statSync.bind(fs);
-  fs.statSync = (p, o) => {
+  const realLstat = fs.promises.lstat.bind(fs.promises);
+  fs.promises.lstat = async (p, o) => {
     if (String(p).endsWith('ancient.tmp')) throw new Error('stat boom');
-    return realStat(p, o);
+    return realLstat(p, o);
   };
   try {
     const res2 = await cleanup.cleanup(false);
     assert.equal(res2.steps.find(s => s.step === 'cleanup_tmp').removed, 0, 'stat throw swallowed per-file');
   } finally {
-    fs.statSync = realStat;
+    fs.promises.lstat = realLstat;
   }
   assert.ok(fs.existsSync(path.join(cfg.tmpDir, 'ancient.tmp')), 'file skipped, not unlinked');
 

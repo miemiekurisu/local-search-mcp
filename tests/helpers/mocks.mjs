@@ -53,6 +53,7 @@ export class PDFParse {
   async load(...a) { return S().load(this, ...a); }
   async getText(...a) { return S().getText(this, ...a); }
   async getInfo(...a) { return S().getInfo(this, ...a); }
+  async destroy(...a) { return S().destroy(this, ...a); }
 }
 const def = async (buffer) => S().parse(buffer);
 export { def as default };
@@ -156,6 +157,7 @@ export function pdfParseState() {
       load: async () => ({}),
       getText: async () => ({ text: '' }),
       getInfo: async () => ({}),
+      destroy: async () => {},
       parse: async () => ({ text: '', numpages: 1 })
     };
   }

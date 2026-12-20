@@ -1,5 +1,6 @@
 import { fetch } from 'undici';
 import { normalizeArxivEntry } from '../paperNormalizer.js';
+import { abortError } from '../../utils/abort.js';
 
 const API_BASE = 'http://export.arxiv.org/api/query';
 const HTML_BASE = 'https://arxiv.org';
@@ -8,57 +9,94 @@ const FETCH_TIMEOUT_MS = 15000;
 
 let lastRequestTime = 0;
 
-async function rateLimitedFetch(url, timeoutMs = FETCH_TIMEOUT_MS) {
-  const now = Date.now();
-  const elapsed = now - lastRequestTime;
-  if (elapsed < MIN_INTERVAL_MS) {
-    await new Promise(resolve => setTimeout(resolve, MIN_INTERVAL_MS - elapsed));
-  }
-  lastRequestTime = Date.now();
+function throwIfAborted(signal) {
+  if (signal?.aborted) throw abortError(signal, 'arXiv request aborted by caller');
+}
 
+function abortableDelay(ms, signal) {
+  if (signal?.aborted) return Promise.reject(abortError(signal, 'arXiv request aborted by caller'));
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener?.('abort', onAbort);
+      resolve();
+    }, ms);
+    function onAbort() {
+      clearTimeout(timer);
+      reject(abortError(signal, 'arXiv request aborted by caller'));
+    }
+    signal?.addEventListener?.('abort', onAbort, { once: true });
+  });
+}
+
+async function fetchOnce(url, timeoutMs, signal) {
+  throwIfAborted(signal);
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const relayAbort = () => controller.abort(signal?.reason ?? 'caller aborted request');
+  if (signal) {
+    if (signal.aborted) relayAbort();
+    else signal.addEventListener('abort', relayAbort, { once: true });
+  }
+  const timer = setTimeout(() => controller.abort(`arXiv request timeout after ${timeoutMs}ms`), timeoutMs);
   try {
-    const response = await fetch(url, {
+    return await fetch(url, {
       headers: {
         'accept': 'application/atom+xml',
         'user-agent': 'local-search-mcp/0.1 (mailto:research@example.com)'
       },
       signal: controller.signal
     });
-
-    if (!response.ok) {
-      if (response.status === 429) {
-        await new Promise(r => setTimeout(r, 3000));
-        lastRequestTime = Date.now();
-        const retryResp = await fetch(url, {
-          headers: {
-            'accept': 'application/atom+xml',
-            'user-agent': 'local-search-mcp/0.1 (mailto:research@example.com)'
-          },
-          signal: controller.signal
-        });
-        if (!retryResp.ok) {
-          // Defensive: all callers wrap this fetch and fall back, but the throw
-          // itself marks the 429-retry failure for any future direct caller.
-          /* c8 ignore start -- unreachable from public entry points today */
-          throw new Error(`arXiv API error: ${retryResp.status} ${retryResp.statusText}`);
-          /* c8 ignore stop */
-        }
-        return retryResp.text();
-      }
-      throw new Error(`arXiv API error: ${response.status} ${response.statusText}`);
+  } catch (err) {
+    if (signal?.aborted) throw abortError(signal, 'arXiv request aborted by caller');
+    if (controller.signal.aborted && err?.name === 'AbortError') {
+      throw Object.assign(new Error(`arXiv request timed out after ${timeoutMs}ms`), { code: 'FETCH_TIMEOUT' });
     }
-
-    return response.text();
+    throw err;
   } finally {
     clearTimeout(timer);
+    if (signal) signal.removeEventListener('abort', relayAbort);
   }
 }
 
-async function fetchArxivHtml(path) {
+async function rateLimitedFetch(url, timeoutMs = FETCH_TIMEOUT_MS, signal = null) {
+  throwIfAborted(signal);
+  const now = Date.now();
+  const elapsed = now - lastRequestTime;
+  if (elapsed < MIN_INTERVAL_MS) {
+    await abortableDelay(MIN_INTERVAL_MS - elapsed, signal);
+  }
+  lastRequestTime = Date.now();
+
+  const response = await fetchOnce(url, timeoutMs, signal);
+
+  if (!response.ok) {
+    if (response.status === 429) {
+      await abortableDelay(3000, signal);
+      lastRequestTime = Date.now();
+      const retryResp = await fetchOnce(url, timeoutMs, signal);
+      if (!retryResp.ok) {
+        // Defensive: all callers wrap this fetch and fall back, but the throw
+        // itself marks the 429-retry failure for any future direct caller.
+        /* c8 ignore start -- unreachable from public entry points today */
+        throw new Error(`arXiv API error: ${retryResp.status} ${retryResp.statusText}`);
+        /* c8 ignore stop */
+      }
+      return retryResp.text();
+    }
+    throw new Error(`arXiv API error: ${response.status} ${response.statusText}`);
+  }
+
+  return response.text();
+}
+
+async function fetchArxivHtml(path, signal = null) {
+  throwIfAborted(signal);
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 15000);
+  const relayAbort = () => controller.abort(signal?.reason ?? 'caller aborted request');
+  if (signal) {
+    if (signal.aborted) relayAbort();
+    else signal.addEventListener('abort', relayAbort, { once: true });
+  }
+  const timer = setTimeout(() => controller.abort('arXiv HTML request timeout after 15000ms'), 15000);
   try {
     const res = await fetch(`${HTML_BASE}${path}`, {
       headers: { 'user-agent': 'Mozilla/5.0 (compatible; local-search-mcp/0.1)' },
@@ -66,10 +104,12 @@ async function fetchArxivHtml(path) {
     });
     if (!res.ok) return null;
     return res.text();
-  } catch {
+  } catch (err) {
+    if (signal?.aborted) throw abortError(signal, 'arXiv request aborted by caller');
     return null;
   } finally {
     clearTimeout(timer);
+    if (signal) signal.removeEventListener('abort', relayAbort);
   }
 }
 
@@ -218,21 +258,23 @@ function extractArxivId(value) {
   return m ? m[1] : null;
 }
 
-export async function search({ query, start = 0, maxResults = 20, sortBy } = {}) {
+export async function search({ query, start = 0, maxResults = 20, sortBy, signal = null } = {}) {
   if (!query) {
     return { papers: [], meta: { total: 0 } };
   }
+  throwIfAborted(signal);
 
   // Try export API first
   let papers = [];
   let total = 0;
   const url = buildSearchUrl({ query, start, maxResults, sortBy });
   try {
-    const xmlText = await rateLimitedFetch(url);
+    const xmlText = await rateLimitedFetch(url, FETCH_TIMEOUT_MS, signal);
     const rawEntries = parseAtomXml(xmlText);
     total = getTotalResults(xmlText);
     papers = rawEntries.map(normalizeArxivEntry);
-  } catch {
+  } catch (err) {
+    if (err?.code === 'ABORTED') throw err;
     // fall through to HTML fallback
   }
 
@@ -245,7 +287,7 @@ export async function search({ query, start = 0, maxResults = 20, sortBy } = {})
   const searchPath = isTitleSearch
     ? `/search/?searchtype=title&query=${encodeURIComponent(query.replace(/^ti:/, ''))}`
     : `/search/?query=${encodeURIComponent(query.replace(/^(all:|abs:|au:)/, ''))}`;
-  const html = await fetchArxivHtml(searchPath);
+  const html = await fetchArxivHtml(searchPath, signal);
   if (html) {
     const htmlPapers = parseHtmlSearchResults(html, maxResults);
     if (htmlPapers.length > 0) {
@@ -256,25 +298,27 @@ export async function search({ query, start = 0, maxResults = 20, sortBy } = {})
   return { papers: [], meta: { total: 0 } };
 }
 
-export async function lookup({ id } = {}) {
+export async function lookup({ id, signal = null } = {}) {
   if (!id) return null;
+  throwIfAborted(signal);
 
   // Try export API first
   try {
     const url = buildLookupUrl(id);
-    const xmlText = await rateLimitedFetch(url, 10000);
+    const xmlText = await rateLimitedFetch(url, 10000, signal);
     const rawEntries = parseAtomXml(xmlText);
     if (rawEntries.length > 0) {
       return normalizeArxivEntry(rawEntries[0]);
     }
-  } catch {
+  } catch (err) {
+    if (err?.code === 'ABORTED') throw err;
     // fall through to HTML fallback
   }
 
   // Fallback: parse HTML abstract page directly
   const arxivId = extractArxivId(id);
   if (!arxivId) return null;
-  const html = await fetchArxivHtml(`/abs/${arxivId}`);
+  const html = await fetchArxivHtml(`/abs/${arxivId}`, signal);
   if (!html) return null;
 
   const entry = searchEntryFromHtml(html);

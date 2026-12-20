@@ -1,4 +1,5 @@
 import { closeChromeDevtoolsMcpClient } from './browser/chromeDevtoolsMcpClient.js';
+import { closeHttpAgents } from './utils/http.js';
 
 const SHUTDOWN_STEP_TIMEOUT_MS = (() => {
   const n = Number(process.env.SHUTDOWN_STEP_TIMEOUT_MS);
@@ -44,6 +45,9 @@ async function withDeadline(label, run, timeoutMs) {
 // without terminating the test runner.
 export async function gracefulClose({
   browserPool,
+  kernel = null,
+  paperCacheStore = null,
+  paperCacheCleanup = null,
   server,
   exit,
   timeoutMs = SHUTDOWN_STEP_TIMEOUT_MS,
@@ -63,6 +67,16 @@ export async function gracefulClose({
       }
     });
   }
+  if (kernel) {
+    await withDeadline('kernel close', () => kernel.close?.(), timeoutMs);
+  }
+  if (paperCacheStore) {
+    await withDeadline('paper cache close', () => paperCacheStore.close?.(), timeoutMs);
+  }
+  if (paperCacheCleanup) {
+    await withDeadline('paper cleanup close', () => paperCacheCleanup.close?.(), timeoutMs);
+  }
+  await withDeadline('http agent close', () => closeHttpAgents(), timeoutMs);
   await withDeadline('chrome-devtools MCP close', () => closeChromeDevtoolsMcpClient().catch(() => {}), timeoutMs);
   if (browserPool) {
     // The pool enforces its own end-to-end deadline. Give it a small outer margin so

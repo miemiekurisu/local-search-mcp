@@ -77,3 +77,31 @@ test('api_fallback with keys at import time', async () => {
   st.responses.length = 0;
   assert.strictEqual(await searchWithFallbacks('q', 10, ['brave', 'tavily', 'exa', 'google']), null);
 });
+
+test('fallback requests carry the caller signal and stop once it aborts', async () => {
+  const { searchViaApi, searchWithFallbacks } = await import('../src/engines/api_fallback.js');
+  const ac = new AbortController();
+  const originalFetch = st.fetch;
+  let seenSignal = null;
+  st.fetch = (url, init) => new Promise((resolve, reject) => {
+    seenSignal = init.signal;
+    init.signal.addEventListener('abort', () => {
+      reject(Object.assign(new Error('aborted'), { name: 'AbortError' }));
+    }, { once: true });
+  });
+  try {
+    const running = searchViaApi('brave', 'q', 5, { signal: ac.signal });
+    setTimeout(() => ac.abort('client gone'), 10);
+    await assert.rejects(running, { code: 'ABORTED' });
+    assert.ok(seenSignal instanceof AbortSignal, 'the caller signal is relayed through fetchWithTimeout');
+    assert.strictEqual(seenSignal.aborted, true, 'the relayed signal fires with the caller');
+  } finally {
+    st.fetch = originalFetch;
+  }
+
+  ac.abort('client gone');
+  const before = st.calls.length;
+  await assert.rejects(searchViaApi('brave', 'q', 5, { signal: ac.signal }), { code: 'ABORTED' });
+  assert.strictEqual(await searchWithFallbacks('q', 10, [], ac.signal), null);
+  assert.strictEqual(st.calls.length, before, 'no provider is called after the caller gave up');
+});

@@ -2,6 +2,7 @@ import * as cheerio from 'cheerio';
 import { CONFIG } from '../config/index.js';
 import { fetchWithTimeout, readBodyBounded } from '../utils/http.js';
 import { canonicalUrl, normalizeWhitespace, stripTrackingUrl, uniqueByUrl, isLikelyBlockedText } from '../utils/normalize.js';
+import { abortError } from '../utils/abort.js';
 import { makeResult, SearchEngineError } from './base.js';
 
 export async function searchCustomHtml(engineConfig, query, opts = {}) {
@@ -13,16 +14,20 @@ export async function searchCustomHtml(engineConfig, query, opts = {}) {
   }
   const url = urlTemplate.replace('{{query}}', encodeURIComponent(query));
   const proxy = opts.proxyRouter?.resolve(opts.proxyProfile || 'auto', url)?.proxyUrl;
+  const signal = opts.signal instanceof AbortSignal ? opts.signal : null;
+  if (signal?.aborted) throw abortError(signal, `${engineConfig.id} search aborted by caller`);
   const resp = await fetchWithTimeout(url, {
     timeoutMs: opts.timeoutMs || CONFIG.defaultTimeoutMs,
     proxyUrl: proxy,
     headers: engineConfig.headers || {},
-    method: engineConfig.method || 'GET'
+    method: engineConfig.method || 'GET',
+    signal
   });
   let html;
   try {
-    html = await readBodyBounded(resp, { maxBytes: 8 * 1024 * 1024, timeoutMs: 30000 });
+    html = await readBodyBounded(resp, { maxBytes: 8 * 1024 * 1024, timeoutMs: 30000, signal });
   } catch (err) {
+    if (err?.code === 'ABORTED' || signal?.aborted) throw abortError(signal, `${engineConfig.id} search aborted by caller`);
     const mapped = ['BODY_TOO_LARGE', 'BODY_TIMEOUT'].includes(err.code) ? err.code : `${engineConfig.id}_BODY_ERROR`;
     throw new SearchEngineError(mapped, err.message);
   }

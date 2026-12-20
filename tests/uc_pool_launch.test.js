@@ -52,6 +52,21 @@ function makeBrowser({ isConnectedValue = true } = {}) {
 
 const pstate = playwrightState();
 
+test('cold browser launch is single-flight across concurrent getBrowser calls', async () => {
+  const browser = makeBrowser();
+  let launches = 0;
+  pstate.launchImpl = async () => {
+    launches += 1;
+    await sleep(50);
+    return browser;
+  };
+  const pool = new PlaywrightPool({});
+  const results = await Promise.all(Array.from({ length: 5 }, () => pool.getBrowser()));
+  assert.equal(launches, 1, 'only one Chromium launch should be attempted');
+  assert.ok(results.every(result => result === browser));
+  assert.equal(pool.browser, browser);
+});
+
 test('launched mode: torn search context recovers and healthy context reused', async () => {
   const browser = makeBrowser();
   pstate.launchImpl = async () => browser;

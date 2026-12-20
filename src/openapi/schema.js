@@ -12,7 +12,7 @@ export function buildOpenApiSpec(baseUrl) {
         post: {
           operationId: 'search_web',
           summary: 'Search the web and optionally fetch pages',
-          description: 'Search DuckDuckGo, Wikipedia, or browser engines (Google/Bing/ChatGPT/DeepSeek). Returns search results with snippets. By default auto-fetches full text from top results (fetch_top_k=5). For additional pages beyond the default, call fetch_page on specific URLs from the results, or increase fetch_top_k. DeepSeek results include the full answer (snippet), the DeepThink reasoning chain (reasoning field), and optional self-verification.',
+          description: 'Search DuckDuckGo, Wikipedia, or browser engines (Google/Bing/ChatGPT/DeepSeek/Duck.ai). DuckDuckGo uses the normal homepage form in the shared Chromium with static fallbacks. Duck.ai is optional, anonymous, browser-session based, and may be limited by the exit IP. Returns search results with snippets. Page fetching is opt-in: fetch_top_k defaults to 0. Call fetch_page on specific URLs, raise fetch_top_k, or use search_and_fetch for evidence bundles. DeepSeek results include the full answer (snippet), the DeepThink reasoning chain (reasoning field), and optional self-verification.',
           requestBody: {
             required: true,
             content: {
@@ -23,8 +23,8 @@ export function buildOpenApiSpec(baseUrl) {
                   properties: {
                     query: { type: 'string', description: 'Search query.' },
                     limit: { type: 'integer', minimum: 1, maximum: 20, default: 10, description: 'Max search results.' },
-                    engines: { type: 'array', items: { type: 'string' }, description: 'Engine list: duckduckgo, wikipedia, google, bing, chatgpt, deepseek.' },
-                    fetch_top_k: { type: 'integer', minimum: 0, maximum: 20, default: 5, description: 'Number of top results to fetch full text (0 = skip fetching). Default 5 fetches ~5 top pages.' },
+                    engines: { type: 'array', items: { type: 'string' }, description: 'Engine list: duckduckgo, wikipedia, google, bing, chatgpt, deepseek, duckai (optional; browser-only, not in defaults).' },
+                    fetch_top_k: { type: 'integer', minimum: 0, maximum: 20, default: 0, description: 'Number of top results to fetch full text (0 = skip fetching, the default). Each fetched page consumes a browser/fetch slot.' },
                     fetch_mode: { type: 'string', enum: ['auto', 'http', 'browser'], default: 'auto', description: 'Fetch mode for full text extraction.' },
                     max_chars_total: { type: 'integer', minimum: 2000, maximum: 100000, default: 30000, description: 'Total character budget across all fetched pages.' },
                     proxy_profile: { type: 'string', description: 'Optional proxy profile name.' },

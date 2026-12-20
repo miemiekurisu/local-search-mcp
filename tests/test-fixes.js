@@ -60,11 +60,11 @@ describe('Bug 5: playwrightPool.js indentation', () => {
 // ============================================================
 
 describe('artifactStore.js: symlink protection', () => {
-  it('should use safeJoin, lstatSync, and isSymbolicLink', () => {
+  it('should use safeJoin, async lstat, and isSymbolicLink', () => {
     const s = src('../src/artifacts/artifactStore.js');
     assert.ok(s.includes('safeJoin(this.baseDir, entry.name)'));
     assert.ok(s.includes('safeJoin(dirPath, file)'));
-    assert.ok(s.includes('lstatSync'));
+    assert.ok(s.includes('fs.promises.lstat'));
     assert.ok(s.includes('isSymbolicLink'));
     assert.ok(!s.includes('catch {}'), 'no silent empty catches');
   });

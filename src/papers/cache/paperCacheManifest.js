@@ -173,12 +173,23 @@ export class PaperCacheManifest {
   }
 
   deleteEntry(id) {
+    return this.deleteEntries([id]).then(removed => removed[0] || null);
+  }
+
+  deleteEntries(ids) {
+    const uniqueIds = [...new Set((Array.isArray(ids) ? ids : [ids]).filter(Boolean))];
+    if (uniqueIds.length === 0) return Promise.resolve([]);
     return _serializedWrite(this.lockPath, () => {
       this._data = null;
       this.load();
-      const removed = this._data.items[id] || null;
-      delete this._data.items[id];
-      this._save();
+      const removed = [];
+      for (const id of uniqueIds) {
+        const item = this._data.items[id];
+        if (!item) continue;
+        removed.push(item);
+        delete this._data.items[id];
+      }
+      if (removed.length > 0) this._save();
       return removed;
     });
   }

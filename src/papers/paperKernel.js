@@ -5,11 +5,44 @@ import { deduplicatePapers } from './paperDeduplicator.js';
 import { rankPapers } from './paperRanker.js';
 import { createPaperRecord, normalizeDoi, normalizeArxivId } from './paperSchemas.js';
 import * as arxivClient from './clients/arxivClient.js';
+import { abortError } from '../utils/abort.js';
 
 const OPENALEX_BASE = 'https://api.openalex.org';
 const SEMANTIC_SCHOLAR_BASE = 'https://api.semanticscholar.org/graph/v1';
 const CROSSREF_BASE = 'https://api.crossref.org/works';
 const UNPAYWALL_BASE = 'https://api.unpaywall.org/v2';
+
+function throwIfAborted(signal) {
+  if (signal?.aborted) throw abortError(signal, 'paper request aborted by caller');
+}
+
+// Retry-after and rate-limit sleeps must be cancellable: a disconnected client
+// otherwise leaves the request sleeping for the full window while holding the
+// caller's queue slot alive.
+function abortableDelay(ms, signal) {
+  if (signal?.aborted) return Promise.reject(abortError(signal, 'paper request aborted by caller'));
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener?.('abort', onAbort);
+      resolve();
+    }, ms);
+    function onAbort() {
+      clearTimeout(timer);
+      reject(abortError(signal, 'paper request aborted by caller'));
+    }
+    signal?.addEventListener?.('abort', onAbort, { once: true });
+  });
+}
+
+// Tool schemas validate these ranges, but the kernel is also called directly by
+// researchPapers and by tests. Zero/NaN/negative values used to produce
+// Math.ceil(maxPapers / 0) => Infinity and unbounded per-source limits.
+function intBudget(value, fallback, min, max) {
+  if (value === undefined || value === null || value === '') return fallback;
+  const n = Number(value);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.min(max, Math.floor(n)));
+}
 
 function getConfig() {
   return {
@@ -33,10 +66,16 @@ function isSourceEnabled(name) {
 }
 
 async function fetchWithRetry(url, options = {}, bodyReader) {
-  const { headers = {}, method = 'GET', body, timeoutMs = 30000 } = options;
+  const { headers = {}, method = 'GET', body, timeoutMs = 30000, signal: externalSignal = null } = options;
   for (let attempt = 1; attempt <= 2; attempt++) {
+    throwIfAborted(externalSignal);
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    const relayAbort = () => controller.abort(externalSignal?.reason ?? 'caller aborted request');
+    if (externalSignal) {
+      if (externalSignal.aborted) relayAbort();
+      else externalSignal.addEventListener('abort', relayAbort, { once: true });
+    }
+    const timer = setTimeout(() => controller.abort(`fetch timeout after ${timeoutMs}ms`), timeoutMs);
     try {
       const res = await fetch(url, {
         method,
@@ -48,21 +87,28 @@ async function fetchWithRetry(url, options = {}, bodyReader) {
         const retryAfter = res.headers.get('retry-after');
         if (retryAfter && attempt === 1) {
           clearTimeout(timer);
-          const delay = /^\d+$/.test(retryAfter) ? Number(retryAfter) * 1000 : 3000;
-          await new Promise(r => setTimeout(r, delay));
+          const retryDelayMs = /^\d+$/.test(retryAfter) ? Number(retryAfter) * 1000 : 3000;
+          await abortableDelay(retryDelayMs, externalSignal);
           continue;
         }
         if (res.status === 429 && attempt === 1) {
           clearTimeout(timer);
-          await new Promise(r => setTimeout(r, 3000));
+          await abortableDelay(3000, externalSignal);
           continue;
         }
         const text = await res.text().catch(() => '');
         throw Object.assign(new Error(`HTTP ${res.status}`), { status: res.status, body: text.slice(0, 500) });
       }
       return await bodyReader(res);
+    } catch (err) {
+      if (externalSignal?.aborted) throw abortError(externalSignal, 'paper request aborted by caller');
+      if (controller.signal.aborted && err?.name === 'AbortError') {
+        throw Object.assign(new Error(`fetch timed out after ${timeoutMs}ms`), { code: 'FETCH_TIMEOUT', url });
+      }
+      throw err;
     } finally {
       clearTimeout(timer);
+      if (externalSignal) externalSignal.removeEventListener('abort', relayAbort);
     }
   }
   // Defensive: with 2 attempts, iteration 2 always returns on ok or throws on
@@ -84,19 +130,19 @@ function openalexSearch(query, options = {}) {
   if (yearTo) params.set('filter', params.get('filter') ? `${params.get('filter')},to_publication_date:${yearTo}-12-31` : `to_publication_date:${yearTo}-12-31`);
   const headers = { 'accept': 'application/json' };
   if (apiKey) headers['api-key'] = apiKey;
-  return fetchJson(`${OPENALEX_BASE}/works?${params}`, { headers });
+  return fetchJson(`${OPENALEX_BASE}/works?${params}`, { headers, signal: options.signal });
 }
 
 function openalexLookup(id, options = {}) {
   const headers = { 'accept': 'application/json' };
   if (options.apiKey) headers['api-key'] = options.apiKey;
-  return fetchJson(`${OPENALEX_BASE}/works/${id}`, { headers });
+  return fetchJson(`${OPENALEX_BASE}/works/${id}`, { headers, signal: options.signal });
 }
 
 function openalexReferences(id, options = {}) {
   const headers = { 'accept': 'application/json' };
   if (options.apiKey) headers['api-key'] = options.apiKey;
-  return fetchJson(`${OPENALEX_BASE}/works/${id}/references`, { headers });
+  return fetchJson(`${OPENALEX_BASE}/works/${id}/references`, { headers, signal: options.signal });
 }
 
 function semanticScholarSearch(query, options = {}) {
@@ -108,7 +154,7 @@ function semanticScholarSearch(query, options = {}) {
   if (yearFrom) params.set('year', `${yearFrom}-${yearTo || ''}`);
   const headers = { 'accept': 'application/json' };
   if (apiKey) headers['x-api-key'] = apiKey;
-  return fetchJson(`${SEMANTIC_SCHOLAR_BASE}/paper/search?${params}`, { headers });
+  return fetchJson(`${SEMANTIC_SCHOLAR_BASE}/paper/search?${params}`, { headers, signal: options.signal });
 }
 
 function semanticScholarLookup(id, options = {}) {
@@ -116,7 +162,7 @@ function semanticScholarLookup(id, options = {}) {
   params.set('fields', 'title,authors,year,venue,publicationTypes,externalIds,abstract,citationCount,referenceCount,fieldsOfStudy,openAccessPdf,isOpenAccess');
   const headers = { 'accept': 'application/json' };
   if (options.apiKey) headers['x-api-key'] = options.apiKey;
-  return fetchJson(`${SEMANTIC_SCHOLAR_BASE}/paper/${id}?${params}`, { headers });
+  return fetchJson(`${SEMANTIC_SCHOLAR_BASE}/paper/${id}?${params}`, { headers, signal: options.signal });
 }
 
 function semanticScholarCitations(id, options = {}) {
@@ -126,7 +172,7 @@ function semanticScholarCitations(id, options = {}) {
   params.set('fields', 'title,authors,year,venue,externalIds,abstract,citationCount');
   const headers = { 'accept': 'application/json' };
   if (apiKey) headers['x-api-key'] = apiKey;
-  return fetchJson(`${SEMANTIC_SCHOLAR_BASE}/paper/${id}/citations?${params}`, { headers });
+  return fetchJson(`${SEMANTIC_SCHOLAR_BASE}/paper/${id}/citations?${params}`, { headers, signal: options.signal });
 }
 
 function semanticScholarReferences(id, options = {}) {
@@ -136,12 +182,12 @@ function semanticScholarReferences(id, options = {}) {
   params.set('fields', 'title,authors,year,venue,externalIds,abstract,citationCount');
   const headers = { 'accept': 'application/json' };
   if (apiKey) headers['x-api-key'] = apiKey;
-  return fetchJson(`${SEMANTIC_SCHOLAR_BASE}/paper/${id}/references?${params}`, { headers });
+  return fetchJson(`${SEMANTIC_SCHOLAR_BASE}/paper/${id}/references?${params}`, { headers, signal: options.signal });
 }
 
 function arxivSearch(query, options = {}) {
   const { limit = 20 } = options;
-  return arxivClient.search({ query: `ti:${query}`, maxResults: limit, sortBy: 'relevance' });
+  return arxivClient.search({ query: `ti:${query}`, maxResults: limit, sortBy: 'relevance', signal: options.signal });
 }
 
 function crossrefSearch(query, options = {}) {
@@ -150,20 +196,20 @@ function crossrefSearch(query, options = {}) {
   params.set('query', query);
   params.set('rows', String(Math.min(limit, 100)));
   if (mailto) params.set('mailto', mailto);
-  return fetchJson(`${CROSSREF_BASE}?${params}`, { headers: { 'accept': 'application/json' } });
+  return fetchJson(`${CROSSREF_BASE}?${params}`, { headers: { 'accept': 'application/json' }, signal: options.signal });
 }
 
 function crossrefLookup(doi, options = {}) {
   const params = new URLSearchParams();
   if (options.mailto) params.set('mailto', options.mailto);
   const qs = params.toString();
-  return fetchJson(`${CROSSREF_BASE}/${encodeURIComponent(doi)}${qs ? '?' + qs : ''}`, { headers: { 'accept': 'application/json' } });
+  return fetchJson(`${CROSSREF_BASE}/${encodeURIComponent(doi)}${qs ? '?' + qs : ''}`, { headers: { 'accept': 'application/json' }, signal: options.signal });
 }
 
 function unpaywallLookup(doi, options = {}) {
   const email = options.email || options.unpaywallEmail;
   if (!email) return Promise.resolve(null);
-  return fetchJson(`${UNPAYWALL_BASE}/${encodeURIComponent(doi)}?email=${encodeURIComponent(email)}`, { headers: { 'accept': 'application/json' } });
+  return fetchJson(`${UNPAYWALL_BASE}/${encodeURIComponent(doi)}?email=${encodeURIComponent(email)}`, { headers: { 'accept': 'application/json' }, signal: options.signal });
 }
 
 function normalizeOpenalexResult(work) {
@@ -294,6 +340,8 @@ export class PaperKernel {
   async searchPapers(args = {}) {
     const query = String(args.query || '').trim();
     if (!query) throw new Error('query is required');
+    const signal = args.signal || null;
+    throwIfAborted(signal);
 
     const sources = this.router.chooseSources({
       domain: args.domain,
@@ -310,22 +358,22 @@ export class PaperKernel {
         let results = [];
         switch (source) {
           case 'openalex': {
-            const data = await openalexSearch(query, { limit, yearFrom: args.year_from || args.yearFrom, yearTo: args.year_to || args.yearTo, apiKey: this._config.openalexKey });
+            const data = await openalexSearch(query, { limit, yearFrom: args.year_from || args.yearFrom, yearTo: args.year_to || args.yearTo, apiKey: this._config.openalexKey, signal });
             results = (data.results || []).map(normalizeOpenalexResult);
             break;
           }
           case 'semantic_scholar': {
-            const data = await semanticScholarSearch(query, { limit, yearFrom: args.year_from || args.yearFrom, yearTo: args.year_to || args.yearTo, apiKey: this._config.semanticScholarKey });
+            const data = await semanticScholarSearch(query, { limit, yearFrom: args.year_from || args.yearFrom, yearTo: args.year_to || args.yearTo, apiKey: this._config.semanticScholarKey, signal });
             results = (data.data || []).map(normalizeSemanticScholarResult);
             break;
           }
           case 'arxiv': {
-            const result = await arxivSearch(query, { limit });
+            const result = await arxivSearch(query, { limit, signal });
             results = result.papers || [];
             break;
           }
           case 'crossref': {
-            const data = await crossrefSearch(query, { limit, mailto: this._config.crossrefMailto });
+            const data = await crossrefSearch(query, { limit, mailto: this._config.crossrefMailto, signal });
             results = (data.message?.items || []).map(normalizeCrossrefResult);
             break;
           }
@@ -339,6 +387,7 @@ export class PaperKernel {
         }
         allPapers.push(...results);
       } catch (err) {
+        if (err?.code === 'ABORTED') throw err;
         failures.push({ source, code: err.status || 'SEARCH_FAILED', message: err.message });
       }
     }
@@ -370,6 +419,8 @@ export class PaperKernel {
   async lookupPaper(args = {}) {
     const identifier = String(args.identifier || '').trim();
     if (!identifier) throw new Error('identifier is required');
+    const signal = args.signal || null;
+    throwIfAborted(signal);
 
     const type = args.identifier_type || args.identifierType || detectIdentifierType(identifier);
     if (!type) throw new Error(`unable to detect identifier type for: ${identifier}`);
@@ -389,10 +440,10 @@ export class PaperKernel {
           case 'openalex': {
             const id = type === 'openalex' ? identifierForSource(identifier, type) : identifierForSource(identifier, 'doi');
             if (type === 'doi') {
-              const data = await openalexSearch(identifier, { limit: 1, apiKey: this._config.openalexKey });
+              const data = await openalexSearch(identifier, { limit: 1, apiKey: this._config.openalexKey, signal });
               if (data.results && data.results.length > 0) paper = normalizeOpenalexResult(data.results[0]);
             } else {
-              const data = await openalexLookup(id, { apiKey: this._config.openalexKey });
+              const data = await openalexLookup(id, { apiKey: this._config.openalexKey, signal });
               if (data && data.id) paper = normalizeOpenalexResult(data);
             }
             break;
@@ -400,30 +451,30 @@ export class PaperKernel {
           case 'semantic_scholar': {
             const id = type === 'semantic_scholar' ? identifierForSource(identifier, type) : identifierForSource(identifier, 'doi');
             if (type === 'doi') {
-              const data = await semanticScholarSearch(identifier, { limit: 1, apiKey: this._config.semanticScholarKey });
+              const data = await semanticScholarSearch(identifier, { limit: 1, apiKey: this._config.semanticScholarKey, signal });
               if (data.data && data.data.length > 0) paper = normalizeSemanticScholarResult(data.data[0]);
             } else {
-              const data = await semanticScholarLookup(id, { apiKey: this._config.semanticScholarKey });
+              const data = await semanticScholarLookup(id, { apiKey: this._config.semanticScholarKey, signal });
               if (data && data.paperId) paper = normalizeSemanticScholarResult(data);
             }
             break;
           }
           case 'arxiv': {
             const id = type === 'arxiv' ? identifierForSource(identifier, type) : identifier;
-            const result = await arxivClient.lookup({ id });
+            const result = await arxivClient.lookup({ id, signal });
             if (result) paper = result;
             break;
           }
           case 'crossref': {
             if (type === 'doi') {
-              const data = await crossrefLookup(identifier, { mailto: this._config.crossrefMailto });
+              const data = await crossrefLookup(identifier, { mailto: this._config.crossrefMailto, signal });
               if (data && data.message) paper = normalizeCrossrefResult(data.message);
             }
             break;
           }
           case 'unpaywall': {
             if (type === 'doi' && this._config.unpaywallEmail) {
-              const data = await unpaywallLookup(identifier, { email: this._config.unpaywallEmail });
+              const data = await unpaywallLookup(identifier, { email: this._config.unpaywallEmail, signal });
               if (data) {
                 paper = createPaperRecord({
                   doi: normalizeDoi(identifier),
@@ -457,6 +508,7 @@ export class PaperKernel {
           }
         }
       } catch (err) {
+        if (err?.code === 'ABORTED') throw err;
         failures.push({ source, code: err.status || 'LOOKUP_FAILED', message: err.message });
       }
     }
@@ -472,12 +524,14 @@ export class PaperKernel {
   async expandPaperCitations(args = {}) {
     const identifier = String(args.identifier || '').trim();
     if (!identifier) throw new Error('identifier is required');
+    const signal = args.signal || null;
+    throwIfAborted(signal);
 
     const direction = args.direction || 'both';
     const limit = Math.max(1, Math.min(args.limit || 50, 200));
     const type = detectIdentifierType(identifier);
 
-    const lookup = await this.lookupPaper({ identifier, identifier_type: type });
+    const lookup = await this.lookupPaper({ identifier, identifier_type: type, signal });
     const rootPaper = lookup.paper;
     if (!rootPaper) return { root_paper: null, edges: [], papers: [], failures: [{ code: 'NOT_FOUND', message: `paper not found: ${identifier}` }] };
 
@@ -492,7 +546,7 @@ export class PaperKernel {
       try {
         if ((direction === 'references' || direction === 'both') && rootPaper.openalex_id) {
           if (source === 'openalex') {
-            const data = await openalexReferences(rootPaper.openalex_id.replace('https://openalex.org/', ''), { apiKey: this._config.openalexKey });
+            const data = await openalexReferences(rootPaper.openalex_id.replace('https://openalex.org/', ''), { apiKey: this._config.openalexKey, signal });
             for (const ref of (data.results || [])) {
               const paper = normalizeOpenalexResult(ref);
               edges.push({ from: rootPaper.openalex_id, to: ref.id, relation: 'cites', source: 'openalex' });
@@ -506,7 +560,7 @@ export class PaperKernel {
 
         if ((direction === 'cited_by' || direction === 'both') && rootPaper.semantic_scholar_id) {
           if (source === 'semantic_scholar') {
-            const data = await semanticScholarCitations(rootPaper.semantic_scholar_id, { limit, apiKey: this._config.semanticScholarKey });
+            const data = await semanticScholarCitations(rootPaper.semantic_scholar_id, { limit, apiKey: this._config.semanticScholarKey, signal });
             for (const entry of (data.data || [])) {
               const citingPaper = entry.citingPaper;
               if (!citingPaper) continue;
@@ -523,7 +577,7 @@ export class PaperKernel {
 
         if ((direction === 'references' || direction === 'both') && rootPaper.semantic_scholar_id) {
           if (source === 'semantic_scholar') {
-            const data = await semanticScholarReferences(rootPaper.semantic_scholar_id, { limit, apiKey: this._config.semanticScholarKey });
+            const data = await semanticScholarReferences(rootPaper.semantic_scholar_id, { limit, apiKey: this._config.semanticScholarKey, signal });
             for (const entry of (data.data || [])) {
               const refPaper = entry.paperCited;
               if (!refPaper) continue;
@@ -537,6 +591,7 @@ export class PaperKernel {
           }
         }
       } catch (err) {
+        if (err?.code === 'ABORTED') throw err;
         failures.push({ source, code: err.status || 'EXPAND_FAILED', message: err.message });
       }
     }
@@ -560,17 +615,19 @@ export class PaperKernel {
   async findOpenAccess(args = {}) {
     const identifier = String(args.identifier || '').trim();
     if (!identifier) throw new Error('identifier is required');
+    const signal = args.signal || null;
+    throwIfAborted(signal);
 
     const type = detectIdentifierType(identifier);
     const doi = type === 'doi' ? normalizeDoi(identifier) : null;
 
     if (!doi) {
-      const lookup = await this.lookupPaper({ identifier, identifier_type: type });
+      const lookup = await this.lookupPaper({ identifier, identifier_type: type, signal });
       const resolvedDoi = lookup.paper?.doi;
       if (!resolvedDoi) {
         return { identifier, is_open_access: false, oa_status: 'unknown', best_pdf_url: null, best_landing_page_url: null, license: null, source_records: [], failures: [{ code: 'NO_DOI', message: 'could not resolve DOI' }] };
       }
-      return this.findOpenAccess({ ...args, identifier: resolvedDoi });
+      return this.findOpenAccess({ ...args, identifier: resolvedDoi, signal });
     }
 
     const failures = [];
@@ -578,7 +635,7 @@ export class PaperKernel {
 
     if (this._config.unpaywallEmail) {
       try {
-        const data = await unpaywallLookup(doi, { email: this._config.unpaywallEmail });
+        const data = await unpaywallLookup(doi, { email: this._config.unpaywallEmail, signal });
         if (data) {
           const oaLocation = data.best_oa_location || data.oa_locations?.[0] || null;
           result = {
@@ -592,6 +649,7 @@ export class PaperKernel {
           };
         }
       } catch (err) {
+        if (err?.code === 'ABORTED') throw err;
         failures.push({ source: 'unpaywall', code: err.status || 'OA_LOOKUP_FAILED', message: err.message });
       }
     } else {
@@ -600,7 +658,7 @@ export class PaperKernel {
 
     if (!result.is_open_access && this._config.openalexKey) {
       try {
-        const data = await openalexSearch(doi, { limit: 1, apiKey: this._config.openalexKey });
+        const data = await openalexSearch(doi, { limit: 1, apiKey: this._config.openalexKey, signal });
         if (data.results && data.results.length > 0) {
           const work = data.results[0];
           if (work.open_access?.is_oa) {
@@ -612,6 +670,7 @@ export class PaperKernel {
           }
         }
       } catch (err) {
+        if (err?.code === 'ABORTED') throw err;
         failures.push({ source: 'openalex', code: err.status || 'OA_FALLBACK_FAILED', message: err.message });
       }
     }
@@ -622,12 +681,15 @@ export class PaperKernel {
   async researchPapers(args = {}) {
     const question = String(args.research_question || args.researchQuestion || '').trim();
     if (!question) throw new Error('research_question is required');
+    const signal = args.signal || null;
+    throwIfAborted(signal);
 
     const domain = args.domain || 'ai_ml';
     const budget = args.budget || {};
-    const maxQueries = Math.min(budget.max_queries || 5, 10);
-    const maxPapers = Math.min(budget.max_papers || 50, 200);
-    const maxCitationExpansions = Math.min(budget.max_citation_expansions || 10, 50);
+    const maxQueries = intBudget(budget.max_queries, 5, 1, 10);
+    const maxPapers = intBudget(budget.max_papers, 50, 1, 200);
+    const maxCitationExpansions = intBudget(budget.max_citation_expansions, 10, 0, 50);
+    const perQueryLimit = Math.max(1, Math.ceil(maxPapers / maxQueries));
 
     const queries = this._generateResearchQueries(question).slice(0, maxQueries);
     const failures = [];
@@ -638,16 +700,18 @@ export class PaperKernel {
         const result = await this.searchPapers({
           query: q,
           domain,
-          limit: Math.ceil(maxPapers / maxQueries),
+          limit: perQueryLimit,
           year_from: args.year_from || args.yearFrom,
           year_to: args.year_to || args.yearTo,
           include_preprints: args.source_policy?.include_preprints !== false,
           open_access_only: args.source_policy?.open_access_only || false,
-          sources: args.sources
+          sources: args.sources,
+          signal
         });
         allPapers.push(...result.papers);
         if (result.failures) failures.push(...result.failures.map(f => ({ ...f, query: q })));
       } catch (err) {
+        if (err?.code === 'ABORTED') throw err;
         failures.push({ query: q, code: err.status || 'RESEARCH_PAPER_FAILED', message: err.message });
       }
     }
@@ -666,7 +730,8 @@ export class PaperKernel {
           const expansion = await this.expandPaperCitations({
             identifier: paper.doi || paper.arxiv_id,
             direction: 'both',
-            limit: Math.ceil(maxCitationExpansions / topPapersForExpansion.length)
+            limit: Math.max(1, Math.ceil(maxCitationExpansions / Math.max(1, topPapersForExpansion.length))),
+            signal
           });
           if (expansion.papers && expansion.papers.length > 0) {
             citationClusters.push({
@@ -677,6 +742,7 @@ export class PaperKernel {
             });
           }
         } catch (err) {
+          if (err?.code === 'ABORTED') throw err;
           failures.push({ identifier: paper.doi || paper.arxiv_id, code: 'CITATION_EXPAND_FAILED', message: err.message });
         }
       }

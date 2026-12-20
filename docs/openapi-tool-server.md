@@ -186,7 +186,9 @@ export function buildOpenApiSpec(baseUrl) {
           operationId: 'search_web',
           summary: 'Search the web and optionally fetch pages',
           description:
-            'Search DuckDuckGo, Wikipedia, or browser engines (Google/Bing/ChatGPT). ' +
+            'Search DuckDuckGo, Wikipedia, or browser engines (Google/Bing/ChatGPT/DeepSeek/Duck.ai). ' +
+            'Google/Bing use public search pages and may need manual CAPTCHA handling via noVNC; ' +
+            'ChatGPT/DeepSeek require a logged-in browser session; Duck.ai is anonymous and exit-IP sensitive. ' +
             'Returns search results with snippets. ' +
             'When fetch_top_k > 0, automatically fetches full text from top results.',
           requestBody: {
@@ -518,7 +520,7 @@ curl -s -H 'Authorization: Bearer sk-xxx' http://127.0.0.1:8765/openapi.json | j
 |------|------|
 | Open WebUI 解析复杂 schema 失败 | v1 只用 `object/string/integer/array`，不用 `oneOf/anyOf/allOf` |
 | 工具返回过长（search_and_fetch/research_problem） | 已有 `max_chars_total` / `fetch_top_k` 控制，description 写清楚限制 |
-| 浏览器引擎需要登录才能用 | description 里注明：google/bing/chatgpt 需 noVNC 先登录，默认用 duckduckgo+wikipedia |
+| 浏览器引擎被挑战或需要会话 | description 里注明：Google/Bing 是公开页面，可能需 noVNC 处理 CAPTCHA；ChatGPT/DeepSeek 需已登录会话；默认用 duckduckgo+wikipedia |
 | Open WebUI 不流式返回 | OpenAPI Tool 结果是完整响应，非流式。长任务需内部控制超时 |
 | MCP 现有端点被破坏 | 不改任何现有路由，新增 `/tools/*` + `/openapi.json`，无冲突 |
 | 客户端中途断开，浏览器槽位被「没人读的结果」占住 | 四条搜索路由用 `openApiRoute(fn, { cancellable: true })`，断连时 abort 引擎与页面任务 |

@@ -28,7 +28,9 @@ test('shutdown waits for Node to retire tabs before stopping Chromium', () => {
 });
 
 test('start.sh caps renderer processes and recycles a wedged CDP endpoint', () => {
-  assert.match(startScript, /VISIBLE_BROWSER_RENDERER_LIMIT="\$\{VISIBLE_BROWSER_RENDERER_LIMIT:-4\}"/);
+  assert.match(startScript, /DEFAULT_RENDERER_LIMIT=2/);
+  assert.match(startScript, /DEFAULT_RENDERER_LIMIT=4/);
+  assert.match(startScript, /VISIBLE_BROWSER_RENDERER_LIMIT="\$\{VISIBLE_BROWSER_RENDERER_LIMIT:-\$\{DEFAULT_RENDERER_LIMIT\}\}"/);
   assert.match(startScript, /--renderer-process-limit=\$\{VISIBLE_BROWSER_RENDERER_LIMIT\}/);
   assert.match(startScript, /http:\/\/127\.0\.0\.1:\$\{VISIBLE_BROWSER_CDP_PORT\}\/json\/version/);
   assert.match(startScript, /watchdog_visible_chromium "\$\{CHROMIUM_PID\}" "\$\{supervisor_pid\}"/);
@@ -42,7 +44,7 @@ test('start.sh caps renderer processes and recycles a wedged CDP endpoint', () =
 test('compose passes the tab-cleanup and DuckDuckGo settings into the container', () => {
   assert.match(composeFile, /stop_grace_period:\s*30s/);
   for (const line of [
-    'DUCKDUCKGO_ENDPOINTS=${DUCKDUCKGO_ENDPOINTS:-lite,html,main}',
+    'DUCKDUCKGO_ENDPOINTS=${DUCKDUCKGO_ENDPOINTS:-lite,html}',
     'DUCKDUCKGO_BLOCK_COOLDOWN_MS=${DUCKDUCKGO_BLOCK_COOLDOWN_MS:-600000}',
     'DUCKDUCKGO_MIN_INTERVAL_MS=${DUCKDUCKGO_MIN_INTERVAL_MS:-2000}',
     'PAGE_CREATE_TIMEOUT_MS=${PAGE_CREATE_TIMEOUT_MS:-15000}',
@@ -51,7 +53,7 @@ test('compose passes the tab-cleanup and DuckDuckGo settings into the container'
     'BROWSER_POOL_SHUTDOWN_TIMEOUT_MS=${BROWSER_POOL_SHUTDOWN_TIMEOUT_MS:-10000}',
     'LOCAL_SEARCH_APP_STOP_GRACE_MS=${LOCAL_SEARCH_APP_STOP_GRACE_MS:-18000}',
     'LOCAL_SEARCH_CHILD_STOP_GRACE_MS=${LOCAL_SEARCH_CHILD_STOP_GRACE_MS:-3000}',
-    'VISIBLE_BROWSER_RENDERER_LIMIT=${VISIBLE_BROWSER_RENDERER_LIMIT:-4}',
+    'VISIBLE_BROWSER_RENDERER_LIMIT=${VISIBLE_BROWSER_RENDERER_LIMIT:-}',
     'VISIBLE_BROWSER_CDP_PROBE_INTERVAL=${VISIBLE_BROWSER_CDP_PROBE_INTERVAL:-5}',
     'VISIBLE_BROWSER_CDP_PROBE_TIMEOUT=${VISIBLE_BROWSER_CDP_PROBE_TIMEOUT:-2}',
     'VISIBLE_BROWSER_CDP_PROBE_FAILURES=${VISIBLE_BROWSER_CDP_PROBE_FAILURES:-3}',

@@ -8,6 +8,8 @@ import { PaperKernel } from './papers/paperKernel.js';
 import { PaperCacheStore } from './papers/cache/paperCacheStore.js';
 import { PaperCacheCleanup } from './papers/cache/paperCacheCleanup.js';
 import { PaperContentKernel } from './papers/content/paperContentKernel.js';
+import { RequestCache } from './common/requestCache.js';
+import { MemoryGuard } from './common/memoryGuard.js';
 
 export function createKernel() {
   ensureDir(CONFIG.artifactDir);
@@ -15,29 +17,55 @@ export function createKernel() {
   const proxyRouter = new ProxyRouter();
   const artifactStore = new ArtifactStore(CONFIG.artifactDir);
   const browserPool = new PlaywrightPool(proxyRouter);
-  const kernel = new SearchKernel({ proxyRouter, browserPool, artifactStore });
+  const requestCache = CONFIG.requestCache.enabled ? new RequestCache({
+    name: 'local-search',
+    maxEntries: CONFIG.requestCache.maxEntries,
+    maxBytes: CONFIG.requestCache.maxBytes,
+    maxEntryBytes: CONFIG.requestCache.maxEntryBytes,
+    defaultTtlMs: CONFIG.requestCache.searchTtlMs
+  }) : null;
 
   const toolRegistry = new ToolRegistry();
-  const paperCacheStore = CONFIG.paperCache.enabled ? new PaperCacheStore() : null;
+  // Cache maintenance is only useful when paper tools are registered. Loading
+  // the manifest and creating cache directories on a host that disabled the
+  // paper surface is pure startup cost (and a synchronous manifest read).
+  const paperToolsEnabled = process.env.ENABLE_PAPER_TOOLS === 'true';
+  const paperCacheStore = paperToolsEnabled && CONFIG.paperCache.enabled ? new PaperCacheStore() : null;
   const paperCacheCleanup = paperCacheStore ? new PaperCacheCleanup(paperCacheStore) : null;
+
+  // Relief is intentionally cheap and idempotent: only drop in-memory cached payloads
+  // and retire parked tabs. Paper cache maintenance is disk-heavy and runs on its own
+  // timer; doing a full manifest scan/unlink pass here blocks the event loop exactly
+  // when the host is already under memory pressure.
+  const memoryGuard = new MemoryGuard({
+    ...CONFIG.memoryGuard,
+    onRelief: async () => {
+      requestCache?.clear();
+      await browserPool.relieveMemory?.();
+    }
+  });
+  memoryGuard.start();
+
+  const kernel = new SearchKernel({ proxyRouter, browserPool, artifactStore, requestCache, memoryGuard });
   let paperKernel = null;
   let paperContentKernel = null;
 
-  if (process.env.ENABLE_PAPER_TOOLS === 'true') {
+  if (paperToolsEnabled) {
     paperKernel = new PaperKernel({ artifactStore, paperCacheStore });
-    paperContentKernel = new PaperContentKernel({ paperKernel, paperCacheStore, paperCacheCleanup });
+    paperContentKernel = new PaperContentKernel({
+      paperKernel,
+      paperCacheStore,
+      // Paper PDF/HTML downloads use the same process-wide slot as fetch_page;
+      // otherwise MAX_FETCH_CONCURRENCY bounds two independent pools and the
+      // actual download concurrency can be twice the configured value.
+      fetchSemaphore: kernel.fetcher?.fetchSemaphore || null,
+      assertHeavyAllowed: () => kernel.assertHeavyAllowed?.()
+    });
 
-    // Real (non-dry-run) periodic cache cleanup. paperContentKernel only ever runs
-    // cleanup(true), so without a timer here the manifest JSON grows unboundedly in
-    // memory and on disk. Run actual deletion every 6h.
-    const cleanupTimer = setInterval(() => {
-      /* c8 ignore start -- 6h interval body; failure-logging path unreachable in a test run */
-      paperCacheCleanup?.cleanup(false).catch(err => {
-        console.error('[local-search-mcp] paper cache cleanup failed:', err.message);
-      });
-      /* c8 ignore stop */
-    }, 6 * 60 * 60 * 1000);
-    cleanupTimer.unref();
+    // Real (non-dry-run) periodic cache cleanup is the only eviction path now;
+    // the content kernel no longer does a full post-fetch cleanup pass.
+    // PaperCacheCleanup owns and closes the timer.
+    paperCacheCleanup?.start();
 
     const missing = [];
     if (!process.env.OPENALEX_API_KEY) missing.push('OpenAlex (get key: https://openalex.org/keys)');
@@ -50,5 +78,15 @@ export function createKernel() {
     }
   }
 
-  return { kernel, browserPool, toolRegistry, paperKernel, paperContentKernel, paperCacheStore, paperCacheCleanup };
+  return {
+    kernel,
+    browserPool,
+    toolRegistry,
+    paperKernel,
+    paperContentKernel,
+    paperCacheStore,
+    paperCacheCleanup,
+    requestCache,
+    memoryGuard
+  };
 }

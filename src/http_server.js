@@ -5,18 +5,30 @@ import { createKernel } from './app.js';
 import { VncHealth } from './browser/vncHealth.js';
 import { gracefulClose } from './lifecycle.js';
 import { createMcpServer } from './mcp/server.js';
+import { classifyToolError } from './common/httpErrors.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { SSEServerTransport } from '@modelcontextprotocol/sdk/server/sse.js';
+import { toJsonSchemaCompat } from '@modelcontextprotocol/sdk/server/zod-json-schema-compat.js';
 import { isInitializeRequest } from '@modelcontextprotocol/sdk/types.js';
 import { registerOpenApiRoutes } from './openapi/routes.js';
+import { safeReleaseSearchResources } from './common/searchCleanup.js';
 
-export function createApp(kernelOverride, browserPoolOverride) {
+export function createApp(kernelOverride, browserPoolOverride, paperDeps = {}) {
   const kernel = kernelOverride || createKernel().kernel;
   const browserPool = kernelOverride ? null : (browserPoolOverride || null);
   const actualBrowserPool = browserPoolOverride || kernel.browserPool;
-  const mcpServer = createMcpServer(kernel, actualBrowserPool);
+  const mcpServer = createMcpServer(kernel, actualBrowserPool, paperDeps);
 
   const rateLimitMap = new Map();
+  // Session lifecycle counters. These make capacity bugs visible on a live
+  // low-memory host: a peak above the configured cap means the reservation
+  // accounting regressed, and a rising eviction count explains client 404s.
+  const sessionStats = { streamablePeak: 0, ssePeak: 0, capacityRejections: 0, evictions: 0 };
+  const sumSessionField = (map, field) => {
+    let total = 0;
+    for (const entry of map.values()) total += Number(entry?.[field]) || 0;
+    return total;
+  };
   const RATE_LIMIT_MAX_ENTRIES = 10000;
   const SWEEP_INTERVAL_MS = Math.max(100, Number(process.env.SWEEP_INTERVAL_MS) || 60000);
   setInterval(() => {
@@ -35,7 +47,15 @@ export function createApp(kernelOverride, browserPoolOverride) {
     }
   }, SWEEP_INTERVAL_MS).unref();
 
+  // Stateful MCP transports are already bounded by MAX_STREAMABLE_SESSIONS /
+  // MAX_SSE_TRANSPORTS, per-session in-flight tracking and the tool queues.
+  // Counting them per socket IP merges every local agent (and every client
+  // behind one reverse proxy) into a single 300/min bucket, so a multi-agent
+  // fan-out starts returning 429 while the server itself is healthy. Keep the
+  // generic limiter for the REST/JSON-RPC surface, where it is the only bound.
+  const sessionTransportPaths = new Set(['/mcp-stream', '/sse', '/messages']);
   function rateLimiter(req, res, next) {
+    if (sessionTransportPaths.has(req.path)) return next();
     const ip = req.ip || req.socket.remoteAddress || 'unknown';
     const now = Date.now();
     let entry = rateLimitMap.get(ip);
@@ -106,10 +126,54 @@ export function createApp(kernelOverride, browserPoolOverride) {
       // Health must stay bounded and answer even while the pool is being closed.
       pagePool = { error: 'pool_status_failed' };
     }
+    let memory = null;
+    try {
+      memory = kernel.memoryGuard?.status?.() || null;
+    } catch {
+      memory = { error: 'memory_status_failed' };
+    }
+    let cache = null;
+    try {
+      cache = kernel.requestCache?.snapshot?.() || null;
+    } catch {
+      cache = { error: 'cache_status_failed' };
+    }
+    let fetchQueue = null;
+    try {
+      fetchQueue = typeof kernel.fetcher?.queueStatus === 'function'
+        ? kernel.fetcher.queueStatus()
+        : null;
+    } catch {
+      fetchQueue = { error: 'fetch_queue_status_failed' };
+    }
     const ok = Boolean(vnc.ok);
     res.setHeader('x-local-search-ok', ok ? 'true' : 'false');
     res.setHeader('cache-control', 'no-store');
-    res.status(ok ? 200 : 503).json({ ok, vnc, page_pool: pagePool });
+    res.status(ok ? 200 : 503).json({
+      ok,
+      vnc,
+      page_pool: pagePool,
+      fetch_queue: fetchQueue,
+      memory,
+      cache,
+      sessions: {
+        streamable: streamableSessions.size,
+        sse: sseTransports.size,
+        streamable_inflight: sumSessionField(streamableSessions, 'inFlight'),
+        streamable_open_streams: sumSessionField(streamableSessions, 'openStreams'),
+        sse_inflight: sumSessionField(sseTransports, 'inFlight'),
+        sse_open_streams: sumSessionField(sseTransports, 'openStreams'),
+        streamable_limit: MAX_STREAMABLE_SESSIONS,
+        sse_limit: MAX_SSE_TRANSPORTS,
+        streamable_peak: sessionStats.streamablePeak,
+        sse_peak: sessionStats.ssePeak,
+        streamable_reservations: streamableReservations,
+        sse_reservations: sseReservations,
+        capacity_rejections: sessionStats.capacityRejections,
+        evictions: sessionStats.evictions,
+        capacity_eviction_min_idle_ms: SESSION_EVICTION_MIN_IDLE_MS
+      }
+    });
   });
 
   app.use(express.json({ limit: '2mb' }));
@@ -168,10 +232,12 @@ export function createApp(kernelOverride, browserPoolOverride) {
         // Nothing to report when the caller already hung up.
         if (clientGone || res.writableEnded || res.headersSent) return;
         const errorObject = err && typeof err === 'object' ? err : {};
-        res.status(500).json({
+        const { code, transient, status } = classifyToolError(err);
+        if (transient) res.set('Retry-After', '5');
+        res.status(status).json({
           ok: false,
           error: {
-            code: errorObject.code || 'ERROR',
+            code,
             message: errorObject.message || String(err),
             engine: errorObject.engine,
             details: redactErrorDetails(errorObject.details),
@@ -188,13 +254,23 @@ export function createApp(kernelOverride, browserPoolOverride) {
   app.get('/browser_sessions', asyncRoute(async () => kernel.browserSessions()));
   app.post('/browser_sessions/open', asyncRoute(args => kernel.openBrowserSession(args)));
   app.post('/browser_sessions/save', asyncRoute(args => kernel.saveBrowserSession(args)));
-  app.post('/search', asyncRoute(args => kernel.searchWeb(args), { cancellable: true }));
+  // Search routes release only after the kernel call settles. The MCP wrapper
+  // already did this; leaving the REST path without it kept a non-CDP search
+  // context (and its browser process) alive until the next request.
+  const withSearchCleanup = (fn) => async (args) => {
+    try {
+      return await fn(args);
+    } finally {
+      await safeReleaseSearchResources(actualBrowserPool, kernel?.engines, args?.engines);
+    }
+  };
+  app.post('/search', asyncRoute(withSearchCleanup(args => kernel.searchWeb(args)), { cancellable: true }));
   app.post('/fetch_page', asyncRoute(args => kernel.fetchPage(args), { cancellable: true }));
-  app.post('/search_and_fetch', asyncRoute(args => kernel.searchAndFetch(args), { cancellable: true }));
-  app.post('/research_problem', asyncRoute(args => kernel.researchProblem(args), { cancellable: true }));
+  app.post('/search_and_fetch', asyncRoute(withSearchCleanup(args => kernel.searchAndFetch(args)), { cancellable: true }));
+  app.post('/research_problem', asyncRoute(withSearchCleanup(args => kernel.researchProblem(args)), { cancellable: true }));
   app.post('/artifact', asyncRoute(args => kernel.getArtifact(args)));
 
-  registerOpenApiRoutes(app, kernel);
+  registerOpenApiRoutes(app, kernel, actualBrowserPool);
 
   // MCP over HTTP — custom JSON-RPC endpoint
   app.post('/mcp', async (req, res) => {
@@ -229,7 +305,7 @@ export function createApp(kernelOverride, browserPoolOverride) {
             },
             serverInfo: { name: 'local-search-mcp', version: '0.1.0' },
             instructions: [
-              'This server provides 8 tools for web search, weather, time, and evidence gathering.',
+              'This server provides core tools for web search, weather, time, and evidence gathering, plus optional paper tools when enabled.',
               'Quick start: use search_web to search DuckDuckGo + Wikipedia (no login needed).',
               'Add "google", "bing", "chatgpt", or "deepseek" to engines[] for browser-based search.',
               'DeepSeek returns full answer + DeepThink reasoning chain (reasoning field) and can self-verify when DEEPSEEK_VERIFY is on.',
@@ -241,188 +317,51 @@ export function createApp(kernelOverride, browserPoolOverride) {
       }
 
       if (message.method === 'tools/list') {
-        const tools = [
-          {
-            name: 'search_web',
-            description: 'Search DuckDuckGo, Wikipedia, or browser engines. Returns up to 20 search results. To use Google/Bing/ChatGPT/DeepSeek, specify them in engines[] explicitly — Google/Bing/ChatGPT need prior login via noVNC (http://localhost:6082); DeepSeek needs a logged-in chat.deepseek.com session. DeepSeek results include the full answer (snippet), the DeepThink reasoning chain (reasoning), and optional self-verification.',
-            inputSchema: {
-              type: 'object',
-              properties: {
-                query: { type: 'string', description: 'Search query' },
-                limit: { type: 'integer', minimum: 1, maximum: 20, description: 'Max results (default: 10)' },
-                engines: { type: 'array', items: { type: 'string' }, description: 'Engines: default uses DuckDuckGo + Wikipedia. Add "google", "bing", "chatgpt", or "deepseek".' },
-                proxy_profile: { type: 'string', description: 'Proxy profile name' }
-              },
-              required: ['query']
-            }
-          },
-          {
-            name: 'fetch_page',
-            description: 'Fetch a URL and return extracted plain text. Falls back to Playwright browser if HTTP fetch fails.',
-            inputSchema: {
-              type: 'object',
-              properties: {
-                url: { type: 'string', description: 'URL to fetch' },
-                mode: { type: 'string', enum: ['auto', 'http', 'browser'], description: 'Fetch mode' },
-                proxy_profile: { type: 'string', description: 'Proxy profile name' },
-                max_chars: { type: 'integer', minimum: 1000, maximum: 100000, description: 'Max characters' }
-              },
-              required: ['url']
-            }
-          },
-          {
-            name: 'search_and_fetch',
-            description: 'Search the web and fetch the top result pages sequentially.',
-            inputSchema: {
-              type: 'object',
-              properties: {
-                query: { type: 'string', description: 'Search query' },
-                limit: { type: 'integer', minimum: 1, maximum: 20 },
-                fetch_top_k: { type: 'integer', minimum: 1, maximum: 20 },
-                max_chars_total: { type: 'integer', minimum: 2000, maximum: 200000 },
-                proxy_profile: { type: 'string' }
-              },
-              required: ['query']
-            }
-          },
-          {
-            name: 'research_problem',
-            description: 'Generate query families from a problem signature, search multiple engines, fetch evidence pages, and return structured evidence candidates.',
-            inputSchema: {
-              type: 'object',
-              properties: {
-                problem_signature: {
-                  type: 'object',
-                  properties: {
-                    task: { type: 'string' },
-                    symptom: { type: 'string' },
-                    error_message: { type: 'string' },
-                    environment: {},
-                    constraints: { type: 'array', items: { type: 'string' } }
-                  }
-                },
-                budget: {
-                  type: 'object',
-                  properties: {
-                    max_queries: { type: 'integer', minimum: 1, maximum: 6 },
-                    max_results_per_query: { type: 'integer', minimum: 1, maximum: 20 },
-                    max_pages: { type: 'integer', minimum: 1, maximum: 20 },
-                    max_chars_total: { type: 'integer', minimum: 2000, maximum: 200000 }
-                  }
-                },
-                source_policy: {
-                  type: 'object',
-                  properties: {
-                    prefer: { type: 'array', items: { type: 'string' } },
-                    proxy_profile: { type: 'string' }
-                  }
-                }
-              },
-              required: ['problem_signature']
-            }
-          },
-          {
-            name: 'get_artifact',
-            description: 'Read a stored artifact in bounded chunks.',
-            inputSchema: {
-              type: 'object',
-              properties: {
-                artifact_ref: { type: 'string', description: 'Artifact reference (e.g. artifact://search/search_xxx.txt)' },
-                offset: { type: 'integer', minimum: 0 },
-                limit: { type: 'integer', minimum: 1, maximum: 100000 }
-              },
-              required: ['artifact_ref']
-            }
-          },
-          {
-            name: 'engine_status',
-            description: 'Return available search engines, proxy profiles, browser session status, and rate limits.',
-            inputSchema: { type: 'object', properties: {} }
-          },
-          {
-            name: 'get_time',
-            description: 'Get current time and date. Supports timezone queries like "Beijing", "Tokyo", "UTC", "New York", "London". Default timezone from TIMEZONE env var.',
-            inputSchema: {
-              type: 'object',
-              properties: {
-                query: { type: 'string', description: 'Timezone hint: "UTC", "Beijing", "Tokyo", "New York", "London", etc.' }
-              }
-            }
-          },
-          {
-            name: 'get_weather',
-            description: 'Get current conditions and 7-day forecast for a location (Open-Meteo, free, no key). Input: pass the full place name directly as one string, e.g. Chinese "北京", "上海三林", "成都武侯区", "三林镇"; English "Beijing", "London, UK"; or coordinates "51.51, -0.13". IMPORTANT for Chinese: a "city+sub-area" like "上海三林" is passed as one string — the tool auto-resolves to the sub-area (三林镇); do NOT split it into province/city/district hierarchy. Chinese names are romanized/OSM-resolved internally. When a name matches multiple same-named places, the tool returns a numbered list with coordinates — then you MUST re-call get_weather with the chosen entry\'s coordinates (e.g. "31.23, 121.47") or a more specific name; do not stop at the list. Examples: "北京" → direct; "上海三林" → 三林镇; "51.51, -0.13" → coordinates.',
-            inputSchema: {
-              type: 'object',
-              properties: {
-                location: { type: 'string', description: 'Location: full place name or coordinates ("lat, lon"). Chinese "city+sub-area" like "上海三林" is fine as one string (auto-resolved). If a previous call returned a numbered location list, re-call with the chosen coordinates or a more specific name.' }
-              },
-              required: ['location']
+        const tools = [];
+        for (const [toolName, tool] of Object.entries(mcpServer.getToolRegistry())) {
+          if (!tool.enabled) continue;
+          let inputSchema = { type: 'object', properties: {} };
+          if (tool.inputSchema) {
+            try {
+              inputSchema = toJsonSchemaCompat(tool.inputSchema, { strictUnions: true, pipeStrategy: 'input' });
+            } catch (err) {
+              console.error(`[mcp-http] schema conversion failed for ${toolName}:`, err.message);
             }
           }
-        ];
+          tools.push({
+            name: toolName,
+            title: tool.title,
+            description: tool.description,
+            inputSchema,
+            ...(tool.annotations ? { annotations: tool.annotations } : {})
+          });
+        }
         return res.json({ jsonrpc: '2.0', id: message.id, result: { tools } });
       }
 
       if (message.method === 'tools/call') {
         const { name, arguments: args } = message.params || {};
-        let result;
-
-        switch (name) {
-          case 'search_web': {
-            const r = await kernel.searchWeb({ ...(args || {}), signal: requestCancel.signal });
-            result = { content: [{ type: 'text', text: JSON.stringify(r, null, 2) }] };
-            break;
-          }
-          case 'fetch_page': {
-            const r = await kernel.fetchPage({ ...(args || {}), signal: requestCancel.signal });
-            result = { content: [{ type: 'text', text: JSON.stringify(r, null, 2) }] };
-            break;
-          }
-          case 'search_and_fetch': {
-            const r = await kernel.searchAndFetch({ ...(args || {}), signal: requestCancel.signal });
-            result = { content: [{ type: 'text', text: JSON.stringify(r, null, 2) }] };
-            break;
-          }
-          case 'research_problem': {
-            const r = await kernel.researchProblem({ ...(args || {}), signal: requestCancel.signal });
-            result = { content: [{ type: 'text', text: JSON.stringify(r, null, 2) }] };
-            break;
-          }
-          case 'get_artifact': {
-            const r = kernel.getArtifact(args || {});
-            result = { content: [{ type: 'text', text: JSON.stringify(r, null, 2) }] };
-            break;
-          }
-          case 'engine_status': {
-            const r = await kernel.engineStatus();
-            result = { content: [{ type: 'text', text: JSON.stringify(r, null, 2) }] };
-            break;
-          }
-          case 'get_time': {
-            const { getCurrentTime } = await import('./tools/time.js');
-            const r = getCurrentTime(args?.query);
-            result = { content: [{ type: 'text', text: r.content }] };
-            break;
-          }
-          case 'get_weather': {
-            const { searchWeather } = await import('./tools/weather.js');
-            const r = await searchWeather(args?.location);
-            if (r.error) {
-              result = { content: [{ type: 'text', text: r.error }], isError: true };
-            } else {
-              result = { content: [{ type: 'text', text: r.content }], locationOptions: r.type === 'location_options' ? r.locations : undefined };
-            }
-            break;
-          }
-          default:
+        const tool = mcpServer.getToolRegistry()[name];
+        if (!tool || !tool.enabled) {
+          return res.json({
+            jsonrpc: '2.0',
+            id: message.id,
+            error: { code: -32601, message: `Method not found: ${name}` }
+          });
+        }
+        let toolArgs = args ?? {};
+        if (tool.inputSchema && typeof tool.inputSchema.safeParseAsync === 'function') {
+          const parsed = await tool.inputSchema.safeParseAsync(toolArgs);
+          if (!parsed.success) {
             return res.json({
               jsonrpc: '2.0',
               id: message.id,
-              error: { code: -32601, message: `Method not found: ${name}` }
+              error: { code: -32602, message: `Invalid params: ${parsed.error.message}` }
             });
+          }
+          toolArgs = parsed.data;
         }
-
+        const result = await tool.handler(toolArgs, { signal: requestCancel.signal });
         return res.json({ jsonrpc: '2.0', id: message.id, result });
       }
 
@@ -455,72 +394,236 @@ export function createApp(kernelOverride, browserPoolOverride) {
   // Each session gets its own transport + McpServer, registered by onsessioninitialized.
   // This follows the SDK's simpleStreamableHttp.js pattern to support multiple clients
   // (e.g. ChatBox uses StreamableHTTPClientTransport with SSE fallback).
-  const MAX_STREAMABLE_SESSIONS = Math.max(1, Number(process.env.MAX_STREAMABLE_SESSIONS) || 500);
+  // Low-memory default: every session owns an McpServer + transport. The old
+  // 500 default let a reconnecting client base grow to hundreds of live
+  // handlers on a 3.7 GB host before anything was evicted.
+  const MAX_STREAMABLE_SESSIONS = Math.max(1, Number(process.env.MAX_STREAMABLE_SESSIONS) || 16);
+  // Reserve initialize slots before the first await; see capacity check below.
+  let streamableReservations = 0;
   // Idle timeout, not a session lifetime. The sweep used to compare against
   // createdAt, so a healthy client was dropped exactly one hour after connect no
   // matter how actively it searched — each drop cost a fresh McpServer + transport
   // handshake on a device that can barely afford one (the paired
   // "evicting stale session" / "session initialized" lines in the logs).
-  const SESSION_IDLE_TTL_MS = Math.max(60000, Number(process.env.SESSION_IDLE_TTL_MS) || 3600000);
+  const SESSION_IDLE_TTL_MS = Math.max(60000, Number(process.env.SESSION_IDLE_TTL_MS) || 300000);
+  // A newly initialized Streamable HTTP client may not open the optional GET
+  // notification stream immediately. Treating openStreams === 0 as disconnected
+  // made a burst of 20 initializes evict four sessions that had just been created,
+  // so their next POST received 404 "Session not found". Capacity pressure may
+  // only reclaim sessions that have been idle for a meaningful interval.
+  const configuredEvictionMinIdleMs = Number(process.env.SESSION_EVICTION_MIN_IDLE_MS);
+  const SESSION_EVICTION_MIN_IDLE_MS = Number.isFinite(configuredEvictionMinIdleMs) && configuredEvictionMinIdleMs >= 0
+    ? Math.min(SESSION_IDLE_TTL_MS, Math.floor(configuredEvictionMinIdleMs))
+    : Math.min(SESSION_IDLE_TTL_MS, 30000);
   // Entries created by older code paths (and by tests) only carry createdAt.
   const idleMs = (entry, now) => now - (entry.lastActivityAt || entry.createdAt || now);
   const touchSession = (entry) => { entry.lastActivityAt = Date.now(); };
+  // Closing a session must retire its McpServer as well as its transport. A
+  // transport-only close leaves the MCP protocol/dispatcher alive, so every
+  // evicted client used to leak server objects and their handlers.
+  const closeSessionEntry = (entry) => {
+    if (!entry || entry.closed) return;
+    entry.closed = true;
+    // A close() implementation may throw synchronously (or return undefined).
+    // Calling .catch on that result used to abort the whole sweep timer, so one
+    // bad session stopped every later eviction and leaked the rest.
+    const attemptClose = (target) => {
+      if (!target || typeof target.close !== 'function') return;
+      try {
+        const result = target.close();
+        if (result && typeof result.catch === 'function') result.catch(() => {});
+      } catch (err) {
+        console.error('[mcp-http] session close failed:', err?.message || err);
+      }
+    };
+    // McpServer.close() closes the protocol and normally its transport. Try the
+    // transport too when present so a half-connected server cannot leave it open.
+    attemptClose(entry.server);
+    attemptClose(entry.transport);
+  };
+  // inFlight > 0 means a tool call is still running on that session. Evicting
+  // it would abort work the client is still waiting on, so capacity pressure
+  // may only reclaim idle sessions.
+  const pickLeastActiveSession = (map, {
+    idleOnly = false,
+    preferDisconnected = false,
+    minIdleMs = 0
+  } = {}) => {
+    let victim = null;
+    const now = Date.now();
+    for (const [sid, entry] of map) {
+      if (idleOnly && (entry.inFlight || 0) > 0) continue;
+      const idle = idleMs(entry, now);
+      if (minIdleMs > 0 && idle < minIdleMs) continue;
+      // A session with no open GET/SSE stream is either disconnected or already
+      // abandoned. Only consider it after the minimum idle interval, otherwise a
+      // freshly initialized client that has not opened its GET stream yet is a
+      // false positive.
+      const disconnected = (entry.openStreams || 0) === 0;
+      const at = entry.lastActivityAt || entry.createdAt || 0;
+      if (!victim
+          || (preferDisconnected && disconnected && !victim.disconnected)
+          || (disconnected === victim.disconnected && at < victim.at)) {
+        victim = { sid, entry, at, disconnected };
+      }
+    }
+    return victim;
+  };
   const STREAMABLE_SWEEP_INTERVAL_MS = Math.max(100, Number(process.env.SWEEP_INTERVAL_MS) || 60000);
   const streamableSessions = new Map();
   setInterval(() => {
     const now = Date.now();
     for (const [sid, entry] of streamableSessions) {
+      // An open GET stream means the client is still connected; a silent but
+      // live session is not stale. A crashed client's stream closes, which lets
+      // this sweep reclaim the session after the idle TTL.
+      if ((entry.inFlight || 0) > 0 || (entry.openStreams || 0) > 0) continue;
       if (idleMs(entry, now) > SESSION_IDLE_TTL_MS) {
         console.log(`[mcp-stream] evicting stale session: ${sid}`);
         streamableSessions.delete(sid);
-        entry.transport.close().catch(() => {});
+        closeSessionEntry(entry);
       }
     }
   }, STREAMABLE_SWEEP_INTERVAL_MS).unref();
   app.all('/mcp-stream', async (req, res) => {
+    let activeEntry = null;
+    let createdEntry = null;
+    let streamEntry = null;
+    let streamFailed = false;
+    let releaseStreamableReservation = null;
+    let transport;
     try {
       const sessionId = req.headers['mcp-session-id'];
-      let transport;
       if (sessionId && streamableSessions.has(sessionId)) {
         const entry = streamableSessions.get(sessionId);
         touchSession(entry);
+        // Only JSON-RPC POSTs are work. The SDK opens a long-lived GET stream
+        // for server notifications; counting that as in-flight made every
+        // healthy session look busy forever, so idle eviction and the stale
+        // sweep could never reclaim anything.
+        if (req.method === 'POST') {
+          entry.inFlight = (entry.inFlight || 0) + 1;
+          activeEntry = entry;
+        } else if (req.method === 'GET') {
+          entry.openStreams = (entry.openStreams || 0) + 1;
+          let released = false;
+          const releaseStream = () => {
+            if (released) return;
+            released = true;
+            entry.openStreams = Math.max(0, (entry.openStreams || 0) - 1);
+          };
+          res.once('close', releaseStream);
+          streamEntry = { release: releaseStream };
+        }
         transport = entry.transport;
       } else if (!sessionId && req.method === 'POST' && isInitializeRequest(req.body)) {
-        if (streamableSessions.size >= MAX_STREAMABLE_SESSIONS) {
-          const oldest = streamableSessions.entries().next().value;
-          if (oldest) {
-            console.log(`[mcp-stream] evicting oldest session: ${oldest[0]}`);
-            streamableSessions.delete(oldest[0]);
-            oldest[1].transport.close().catch(() => {});
+        if (streamableSessions.size + streamableReservations >= MAX_STREAMABLE_SESSIONS) {
+          const victim = pickLeastActiveSession(streamableSessions, {
+            idleOnly: true,
+            preferDisconnected: true,
+            minIdleMs: SESSION_EVICTION_MIN_IDLE_MS
+          });
+          if (victim) {
+            console.log(`[mcp-stream] evicting least-active session: ${victim.sid}`);
+            sessionStats.evictions += 1;
+            streamableSessions.delete(victim.sid);
+            closeSessionEntry(victim.entry);
+          } else {
+            // Every session is mid-call. Rejecting immediately is the only
+            // bounded option: killing a running tool call, or queueing an
+            // unbounded number of new sessions, both turn overload into a
+            // hang on a 3.7 GB host.
+            sessionStats.capacityRejections += 1;
+            res.set('Retry-After', '5').status(503).json({
+              jsonrpc: '2.0',
+              error: { code: -32000, message: 'Too many active MCP sessions; retry later' },
+              id: null
+            });
+            return;
           }
         }
-        transport = new StreamableHTTPServerTransport({
-          sessionIdGenerator: () => randomUUID(),
-          onsessioninitialized: (sid) => {
-            console.log(`[mcp-stream] session initialized: ${sid}`);
-            streamableSessions.set(sid, { transport, createdAt: Date.now(), lastActivityAt: Date.now() });
-          }
-        });
-        transport.onclose = () => {
-          const sid = transport.sessionId;
-          if (sid && streamableSessions.has(sid)) {
-            console.log(`[mcp-stream] session closed: ${sid}`);
-            streamableSessions.delete(sid);
-          }
+        // Reserve the slot before the first await. Without this, concurrent
+        // initializes all observe the same pre-insert size and overshoot the cap.
+        streamableReservations += 1;
+        let reserved = true;
+        releaseStreamableReservation = () => {
+          if (!reserved) return;
+          reserved = false;
+          streamableReservations = Math.max(0, streamableReservations - 1);
         };
-        const server = createMcpServer(kernel, actualBrowserPool);
-        await server.connect(transport);
+        let server;
+        try {
+          transport = new StreamableHTTPServerTransport({
+            sessionIdGenerator: () => randomUUID(),
+            onsessioninitialized: (sid) => {
+              console.log(`[mcp-stream] session initialized: ${sid}`);
+              // The session is now visible in the map, so the reservation can
+              // be returned without ever exposing a slot below the real usage.
+              const entry = {
+                transport,
+                server,
+                createdAt: Date.now(),
+                lastActivityAt: Date.now(),
+                inFlight: 1,
+                openStreams: 0
+              };
+              streamableSessions.set(sid, entry);
+              sessionStats.streamablePeak = Math.max(sessionStats.streamablePeak, streamableSessions.size);
+              activeEntry = entry;
+              createdEntry = entry;
+              releaseStreamableReservation?.();
+            }
+          });
+          transport.onclose = () => {
+            const sid = transport.sessionId;
+            const entry = sid ? streamableSessions.get(sid) : null;
+            if (sid && entry) {
+              console.log(`[mcp-stream] session closed: ${sid}`);
+              streamableSessions.delete(sid);
+              closeSessionEntry(entry);
+            }
+          };
+          server = createMcpServer(kernel, actualBrowserPool, paperDeps);
+          await server.connect(transport);
+        } catch (err) {
+          // connect() can fail before onsessioninitialized. Close whatever was
+          // created and return the reserved slot; otherwise one malformed
+          // initialize permanently consumes capacity.
+          releaseStreamableReservation?.();
+          closeSessionEntry({ transport, server });
+          throw err;
+        }
+      } else if (sessionId) {
+        // MCP stateful transports must report an unknown/expired session as 404.
+        // stdio_proxy relies on this exact status to re-initialize and replay the
+        // request; returning 400 left long-idle clients permanently broken.
+        res.status(404).json({
+          jsonrpc: '2.0',
+          error: { code: -32001, message: 'Session not found' },
+          id: null
+        });
+        return;
       } else {
         res.status(400).json({
           jsonrpc: '2.0',
-          error: { code: -32000, message: 'Bad Request: No valid session ID provided' },
+          error: { code: -32000, message: 'Bad Request: Mcp-Session-Id header is required' },
           id: null
         });
         return;
       }
       await transport.handleRequest(req, res, req.body);
     } catch (err) {
+      streamFailed = true;
       console.error('[mcp-stream] error:', err);
+      // A session whose initialize response never reached the client is
+      // unusable. Retire it here instead of waiting for the idle TTL.
+      if (createdEntry && !res.headersSent) {
+        const sid = transport?.sessionId;
+        if (sid && streamableSessions.get(sid) === createdEntry) streamableSessions.delete(sid);
+        closeSessionEntry(createdEntry);
+        activeEntry = null;
+        createdEntry = null;
+      }
       if (!res.headersSent) {
         res.status(500).json({
           jsonrpc: '2.0',
@@ -528,36 +631,70 @@ export function createApp(kernelOverride, browserPoolOverride) {
           id: null
         });
       }
+    } finally {
+      if (activeEntry) {
+        activeEntry.inFlight = Math.max(0, (activeEntry.inFlight || 0) - 1);
+        // Idle time must be measured from when the request finished, not when it
+        // started. A 60s tool call used to leave the session already past
+        // SESSION_EVICTION_MIN_IDLE_MS the moment it completed, so a new
+        // initialize could evict a client that had just received its result.
+        touchSession(activeEntry);
+      }
+      // The SDK's Node adapter normally awaits the live SSE body, but that is an
+      // implementation detail, not a contract. Keep the stream counted until the
+      // response is actually finished or destroyed; otherwise a GET stream that
+      // outlives handleRequest() would be treated as disconnected and reclaimed.
+      if (streamEntry && (streamFailed || res.writableEnded || res.destroyed)) streamEntry.release();
+      releaseStreamableReservation?.();
     }
   });
 
   // SSE transport for remote MCP clients (opencode uses SSE for "type": "remote")
   // Each SSE connection needs its own McpServer (SDK Protocol only supports one transport per instance)
   // plus a serialized send() to prevent SSE write interleaving under concurrency.
-  const MAX_SSE_TRANSPORTS = Math.max(1, Number(process.env.MAX_SSE_TRANSPORTS) || 500);
+  const MAX_SSE_TRANSPORTS = Math.max(1, Number(process.env.MAX_SSE_TRANSPORTS) || 16);
+  let sseReservations = 0;
   const sseTransports = new Map();
   setInterval(() => {
     const now = Date.now();
     for (const [sid, entry] of sseTransports) {
+      if ((entry.inFlight || 0) > 0 || (entry.openStreams || 0) > 0) continue;
       if (idleMs(entry, now) > SESSION_IDLE_TTL_MS) {
         console.log(`[sse] evicting stale session: ${sid}`);
         sseTransports.delete(sid);
-        entry.server.close().catch(() => {});
+        closeSessionEntry(entry);
       }
     }
   }, SWEEP_INTERVAL_MS).unref();
 
   app.get('/sse', async (req, res) => {
+    let transport;
+    let server;
+    let entry = null;
+    let reserved = false;
     try {
-      const transport = new SSEServerTransport('/messages', res);
-      if (sseTransports.size >= MAX_SSE_TRANSPORTS) {
-        const oldest = sseTransports.entries().next().value;
-        if (oldest) {
-          console.log(`[sse] evicting oldest transport: ${oldest[0]}`);
-          sseTransports.delete(oldest[0]);
-          oldest[1].server.close().catch(() => {});
+      if (sseTransports.size + sseReservations >= MAX_SSE_TRANSPORTS) {
+        const victim = pickLeastActiveSession(sseTransports, {
+          idleOnly: true,
+          preferDisconnected: true,
+          minIdleMs: SESSION_EVICTION_MIN_IDLE_MS
+        });
+        if (victim) {
+          console.log(`[sse] evicting least-active transport: ${victim.sid}`);
+            sessionStats.evictions += 1;
+          sseTransports.delete(victim.sid);
+          closeSessionEntry(victim.entry);
+        } else {
+            sessionStats.capacityRejections += 1;
+          res.set('Retry-After', '5').status(503).end('Too many active SSE transports; retry later');
+          return;
         }
       }
+      // Reserve before server.connect(), for the same reason as the streamable
+      // transport: concurrent GETs must not all pass the pre-insert size check.
+      sseReservations += 1;
+      reserved = true;
+      transport = new SSEServerTransport('/messages', res);
 
       // Serialize send() to prevent SSE write interleaving from concurrent tool handlers.
       // Add a timeout guard so a stalled connection doesn't freeze the queue forever.
@@ -579,16 +716,38 @@ export function createApp(kernelOverride, browserPoolOverride) {
         return task;
       };
 
-      const server = createMcpServer(kernel, actualBrowserPool);
+      server = createMcpServer(kernel, actualBrowserPool, paperDeps);
+      entry = {
+        transport,
+        server,
+        createdAt: Date.now(),
+        lastActivityAt: Date.now(),
+        inFlight: 0,
+        openStreams: 1
+      };
+      // Install the close hook before connect(). start() installs its own
+      // response close handler, and a client can vanish between connect()
+      // returning and a listener registered afterwards -- that race used to
+      // leave an orphan transport in the map until the process restarted.
+      transport.onclose = () => {
+        const sid = transport.sessionId;
+        if (sseTransports.get(sid) === entry) sseTransports.delete(sid);
+        closeSessionEntry(entry);
+      };
       await server.connect(transport);
-
-      sseTransports.set(transport.sessionId, { transport, server, createdAt: Date.now(), lastActivityAt: Date.now() });
-
-      res.on('close', () => {
-        sseTransports.delete(transport.sessionId);
-        server.close().catch(() => {});
-      });
+      if (entry.closed || res.destroyed || res.writableEnded) {
+        throw new Error('SSE client disconnected during setup');
+      }
+      sseTransports.set(transport.sessionId, entry);
+      sessionStats.ssePeak = Math.max(sessionStats.ssePeak, sseTransports.size);
+      sseReservations = Math.max(0, sseReservations - 1);
+      reserved = false;
     } catch (err) {
+      if (reserved) {
+        sseReservations = Math.max(0, sseReservations - 1);
+        reserved = false;
+      }
+      closeSessionEntry(entry || { transport, server });
       console.error('[sse] connection error:', err);
       if (!res.headersSent) {
         res.status(500).end('Internal error');
@@ -602,6 +761,7 @@ export function createApp(kernelOverride, browserPoolOverride) {
     if (!entry) {
       return res.status(404).end('Session not found');
     }
+    entry.inFlight = (entry.inFlight || 0) + 1;
     touchSession(entry);
     try {
       await entry.transport.handlePostMessage(req, res, req.body);
@@ -610,10 +770,12 @@ export function createApp(kernelOverride, browserPoolOverride) {
       if (!res.headersSent) {
         res.status(500).end('Internal error');
       }
+    } finally {
+      entry.inFlight = Math.max(0, (entry.inFlight || 0) - 1);
     }
   });
 
-  return { app, kernel, browserPool: actualBrowserPool, mcpServer, sseTransports, streamableSessions, rateLimitMap };
+  return { app, kernel, browserPool: actualBrowserPool, mcpServer, sseTransports, streamableSessions, sessionStats, rateLimitMap };
 }
 
 // ── Top-level entry point (when run directly, not imported) ──
@@ -621,12 +783,18 @@ if (process.argv[1] && (
   process.argv[1] === import.meta.filename ||
   process.argv[1].replace(/\\/g, '/').endsWith('/src/http_server.js')
 )) {
-  const { kernel, browserPool } = createKernel();
-  const { app } = createApp(kernel);
+  const created = createKernel();
+  const { kernel, browserPool } = created;
+  const { app } = createApp(kernel, undefined, {
+    paperKernel: created.paperKernel,
+    paperContentKernel: created.paperContentKernel,
+    paperCacheStore: created.paperCacheStore,
+    paperCacheCleanup: created.paperCacheCleanup
+  });
   const server = app.listen(CONFIG.port, '0.0.0.0', () => {
     /* c8 ignore start -- entrypoint listener body runs only in the spawned child process;
        Windows test hosts cannot deliver graceful signals to a child. */
-    server.maxConnections = 50;
+    server.maxConnections = CONFIG.serverMaxConnections;
     console.log(`[local-search-mcp] HTTP server listening on :${CONFIG.port}`);
     console.log(`[local-search-mcp] MCP JSON-RPC endpoint: http://localhost:${CONFIG.port}/mcp`);
     console.log(`[local-search-mcp] MCP Streamable HTTP endpoint: http://localhost:${CONFIG.port}/mcp-stream`);
@@ -637,7 +805,7 @@ if (process.argv[1] && (
   async function shutdown() {
     /* c8 ignore start -- reached only via SIGTERM/SIGINT, undeliverable to children on Windows */
     console.log('[local-search-mcp] shutting down');
-    await gracefulClose({ browserPool, server, exit: () => process.exit(0) });
+    await gracefulClose({ kernel, browserPool, server, paperCacheStore: created.paperCacheStore, exit: () => process.exit(0) });
   }
   /* c8 ignore stop */
   process.on('SIGTERM', shutdown);

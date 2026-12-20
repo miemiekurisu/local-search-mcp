@@ -88,9 +88,7 @@ export class PaperCacheStore {
     const paperKey = metadata.paper_key || derivePaperKey(metadata);
     const filePath = this._fileForVariant(variant, paperKey, hash);
     ensureDir(path.dirname(filePath));
-    const tmpPath = filePath + '.part.' + crypto.randomBytes(4).toString('hex');
-    fs.writeFileSync(tmpPath, data);
-    fs.renameSync(tmpPath, filePath);
+    await this._writeFileAtomic(filePath, data);
     const id = await this.manifest.addEntry({
       paper_key: paperKey,
       identifier_type: metadata.identifier_type || null,
@@ -116,7 +114,7 @@ export class PaperCacheStore {
     if (!this.enabled) return null;
     const filePath = this._fileForVariant('text', paperKey, null);
     ensureDir(path.dirname(filePath));
-    fs.writeFileSync(filePath, text, 'utf8');
+    await this._writeFileAtomic(filePath, text, 'utf8');
     const hash = this._contentHash(Buffer.from(text, 'utf8'));
     const id = await this.manifest.addEntry({
       paper_key: paperKey,
@@ -149,7 +147,7 @@ export class PaperCacheStore {
     const filePath = this._fileForVariant(variant, paperKey, null);
     ensureDir(path.dirname(filePath));
     const json = JSON.stringify(data, null, 2);
-    fs.writeFileSync(filePath, json, 'utf8');
+    await this._writeFileAtomic(filePath, json, 'utf8');
     const hash = this._contentHash(Buffer.from(json, 'utf8'));
     return await this.manifest.addEntry({
       identifier_type: metadata.identifier_type || null,
@@ -169,25 +167,47 @@ export class PaperCacheStore {
     });
   }
 
-  async readRaw(entryId) {
+  async _writeFileAtomic(filePath, data, encoding = null) {
+    const tmpPath = filePath + '.part.' + crypto.randomBytes(4).toString('hex');
+    try {
+      if (encoding) await fs.promises.writeFile(tmpPath, data, encoding);
+      else await fs.promises.writeFile(tmpPath, data);
+      await fs.promises.rename(tmpPath, filePath);
+    } catch (err) {
+      // Never leave a half-written .part file behind on a failed cache write.
+      await fs.promises.unlink(tmpPath).catch(() => {});
+      throw err;
+    }
+  }
+
+  async _readEntry(entryId, encoding = null) {
     const entry = this.manifest.getItem(entryId);
-    if (!entry || !fs.existsSync(entry.file_path)) return null;
+    if (!entry) return null;
+    let data;
+    try {
+      data = encoding
+        ? await fs.promises.readFile(entry.file_path, encoding)
+        : await fs.promises.readFile(entry.file_path);
+    } catch (err) {
+      if (err?.code === 'ENOENT') return null;
+      throw err;
+    }
     await this.manifest.touch(entryId);
-    return { data: fs.readFileSync(entry.file_path), entry };
+    return { data, entry };
+  }
+
+  async readRaw(entryId) {
+    return await this._readEntry(entryId);
   }
 
   async readText(entryId) {
-    const entry = this.manifest.getItem(entryId);
-    if (!entry || !fs.existsSync(entry.file_path)) return null;
-    await this.manifest.touch(entryId);
-    return { data: fs.readFileSync(entry.file_path, 'utf8'), entry };
+    return await this._readEntry(entryId, 'utf8');
   }
 
   async readJson(entryId) {
-    const entry = this.manifest.getItem(entryId);
-    if (!entry || !fs.existsSync(entry.file_path)) return null;
-    await this.manifest.touch(entryId);
-    return { data: JSON.parse(fs.readFileSync(entry.file_path, 'utf8')), entry };
+    const row = await this._readEntry(entryId, 'utf8');
+    if (!row) return null;
+    return { data: JSON.parse(row.data), entry: row.entry };
   }
 
   findPaper(paperKey) {
@@ -205,18 +225,51 @@ export class PaperCacheStore {
   }
 
   async cleanupItems(items, dryRun = true) {
-    const removed = [];
-    for (const item of items) {
-      if (item.pinned) continue;
-      try {
-        if (fs.existsSync(item.file_path)) {
-          if (!dryRun) fs.unlinkSync(item.file_path);
+    const seen = new Set();
+    const candidates = [];
+    for (const item of Array.isArray(items) ? items : []) {
+      if (!item || !item.id || item.pinned || seen.has(item.id)) continue;
+      seen.add(item.id);
+      candidates.push(item);
+    }
+    if (candidates.length === 0) return [];
+    if (dryRun) {
+      return candidates.map(item => ({ id: item.id, file_path: item.file_path, variant: item.variant, dry_run: true }));
+    }
+
+    // One lock/load/save for the whole batch. The previous implementation saved the
+    // complete JSON manifest once per item, turning a cleanup of N rows into O(N^2)
+    // disk writes and a long synchronous block on the event loop.
+    let removedEntries;
+    try {
+      removedEntries = await this.manifest.deleteEntries(candidates.map(item => item.id));
+    } catch (err) {
+      console.error(`[cache-cleanup] manifest batch delete failed: ${err.message}`);
+      return [];
+    }
+    if (removedEntries.length === 0) return [];
+
+    // Re-read after the manifest update: a shared sections/text/chunks file may still
+    // be referenced by a newer row with the same path, so only unlink paths with no
+    // surviving manifest reference.
+    const remainingPaths = new Set(this.manifest.allEntries().map(entry => entry.file_path));
+    const pathsToDelete = new Set();
+    const removed = removedEntries.map(entry => {
+      if (entry.file_path && !remainingPaths.has(entry.file_path)) pathsToDelete.add(entry.file_path);
+      return { id: entry.id, file_path: entry.file_path, variant: entry.variant, dry_run: false };
+    });
+
+    const paths = [...pathsToDelete];
+    for (let offset = 0; offset < paths.length; offset += 16) {
+      await Promise.all(paths.slice(offset, offset + 16).map(async (filePath) => {
+        try {
+          await fs.promises.unlink(filePath);
+        } catch (err) {
+          if (err.code !== 'ENOENT') {
+            console.error(`[cache-cleanup] failed to unlink ${filePath}: ${err.message}`);
+          }
         }
-        if (!dryRun) await this.manifest.deleteEntry(item.id);
-        removed.push({ id: item.id, file_path: item.file_path, variant: item.variant, dry_run: dryRun });
-      } catch (err) {
-        console.error(`[cache-cleanup] failed to remove ${item.id}: ${err.message}`);
-      }
+      }));
     }
     return removed;
   }
